@@ -120,6 +120,19 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
     member = message.author
+    # Saved spam words apply to everyone, including mods and the owner.
+    spam_word = find_spam_word(message.guild.id, message.content)
+    if spam_word and not message.content.strip().lower().startswith(
+            (f"{PREFIX}spamword", f"<@")):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        warn = await message.channel.send(
+            f"⚠️ {member.mention}, no spamming. "
+            f"The word '{spam_word}' is not allowed.")
+        await warn.delete(delay=5)
+        return
     if isinstance(member, discord.Member) and not is_mod(member):
         now = time.time()
         times = msg_times[member.id]
@@ -133,10 +146,7 @@ async def on_message(message: discord.Message):
         last_text[member.id] = (text, count)
 
         reason = None
-        spam_word = find_spam_word(message.guild.id, message.content)
-        if spam_word:
-            reason = f"the word '{spam_word}' is not allowed"
-        elif INVITE_RE.search(message.content):
+        if INVITE_RE.search(message.content):
             reason = "invite links are not allowed"
         elif len(times) > SPAM_LIMIT:
             reason = "sending messages too fast"
@@ -410,8 +420,17 @@ def play_next(guild: discord.Guild):
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # noqa: BLE001
         ffmpeg_exe = "ffmpeg"
-    print(f"Playing {track['title']!r} with ffmpeg={ffmpeg_exe}", flush=True)
-    source = discord.FFmpegOpusAudio(track["url"], executable=ffmpeg_exe, **FFMPEG_OPTS)
+    print(f"Playing {track['title']!r} with ffmpeg={ffmpeg_exe} "
+          f"opus_loaded={discord.opus.is_loaded()}", flush=True)
+    # Download the audio first, then play the local file. Streaming straight
+    # from the CDN can stall silently on some hosting networks.
+    local_path = track.get("local_path")
+    if local_path and os.path.exists(local_path):
+        source = discord.FFmpegOpusAudio(local_path, executable=ffmpeg_exe,
+                                         options="-vn")
+    else:
+        source = discord.FFmpegOpusAudio(track["url"], executable=ffmpeg_exe,
+                                         **FFMPEG_OPTS)
 
     def _after(err):
         if err:
@@ -447,6 +466,26 @@ async def play(ctx, *, query: str):
         print(f"fetch_track failed for {query!r}: {type(e).__name__}: {e}", flush=True)
         await ctx.send("❌ Song not found, try another name.")
         return
+    try:  # pre-download so playback does not depend on CDN streaming
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".audio")
+        os.close(fd)
+        def _download():
+            req = urllib.request.Request(track["url"],
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            return os.path.getsize(path)
+        size = await asyncio.get_running_loop().run_in_executor(None, _download)
+        print(f"Downloaded {track['title']!r}: {size} bytes", flush=True)
+        if size > 10000:
+            track["local_path"] = path
+    except Exception as dl_err:  # noqa: BLE001
+        print(f"Pre-download failed ({dl_err}); streaming instead", flush=True)
     queues[ctx.guild.id].append(track)
     if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
         await ctx.send(f"➕ Added to queue: **{track['title']}** (position {len(queues[ctx.guild.id])})")
