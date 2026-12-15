@@ -156,9 +156,8 @@ async def on_message(message: discord.Message):
         except discord.HTTPException:
             pass
         warn = await message.channel.send(
-            f"⚠️ {member.mention}, no spamming. "
-            f"The word '{spam_word}' is not allowed.")
-        await warn.delete(delay=5)
+            f"⚠️ {member.mention}, no spamming.")
+        await warn.delete(delay=2)
         return
     if isinstance(member, discord.Member) and not is_mod(member):
         now = time.time()
@@ -187,7 +186,7 @@ async def on_message(message: discord.Message):
                 pass
             warn = await message.channel.send(
                 f"⚠️ {member.mention}, stop spamming ({reason}).")
-            await warn.delete(delay=5)
+            await warn.delete(delay=2)
             if len(times) > SPAM_LIMIT + 3:  # heavy spam -> 1 minute timeout
                 try:
                     await member.timeout(discord.utils.utcnow() + timedelta(minutes=1),
