@@ -1,3 +1,1 @@
-discord.py[voice]
-yt-dlp
-imageio-ffmpeg
+discord.py

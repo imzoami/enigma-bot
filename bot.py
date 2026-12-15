@@ -1,21 +1,17 @@
-"""Umair's Discord auto bot: welcome + anti-spam + music + moderation.
+"""Umair's Discord auto bot: welcome + anti-spam + moderation + list counter.
 
 Run:  DISCORD_TOKEN=... .venv/bin/python bot.py
 Optional env: WELCOME_CHANNEL_ID, COMMAND_PREFIX (default !)
 """
-import asyncio
 import json
 import os
 import re
 import time
 import unicodedata
-import urllib.parse
-import urllib.request
 from datetime import timedelta
 from collections import Counter, defaultdict, deque
 
 import discord
-import yt_dlp
 from discord.ext import commands
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
@@ -25,7 +21,6 @@ PREFIX = os.environ.get("COMMAND_PREFIX", "!")
 intents = discord.Intents.default()
 intents.members = True            # welcome messages (enable Server Members intent in portal)
 intents.message_content = True    # prefix commands + anti-spam (enable Message Content intent)
-intents.voice_states = True       # music
 
 bot = commands.Bot(command_prefix=commands.when_mentioned_or(PREFIX), intents=intents, help_command=None, proxy=os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY"))
 
@@ -40,6 +35,27 @@ REPEAT_LIMIT = 4                      # same message 4 times in a row = spam
 def is_mod(member: discord.Member) -> bool:
     p = member.guild_permissions
     return p.administrator or p.kick_members or p.ban_members or p.moderate_members
+
+
+STAFF_ROLE_WORDS = ("admin", "ceo", "owner", "mic", "host")
+
+
+def _is_staff_role_name(name: str) -> bool:
+    # NFKC so fancy-font role names (𝗔𝗱𝗺𝗶𝗻, 𝗠𝗶𝗰 𝗛𝗼𝘀𝘁) match too.
+    normalized = unicodedata.normalize("NFKC", name).lower()
+    return any(word in normalized for word in STAFF_ROLE_WORDS)
+
+
+def is_staff(member) -> bool:
+    """Staff = server owner, administrators, or Admin/CEO/Owner/Mic/Host roles
+    (Umair, 2026-12-15)."""
+    if not isinstance(member, discord.Member):
+        return False
+    if member.guild and member.id == member.guild.owner_id:
+        return True
+    if member.guild_permissions.administrator:
+        return True
+    return any(_is_staff_role_name(role.name) for role in member.roles)
 
 
 # ---------------- saved spam words ----------------
@@ -75,7 +91,7 @@ def find_spam_word(guild_id: int, content: str):
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
-    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | music + moderation"))
+    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation + list counter"))
 
 
 # ---------------- welcome ----------------
@@ -168,8 +184,10 @@ async def on_message(message: discord.Message):
                 except discord.HTTPException:
                     pass
             return
-    # "@Bot play <song>" works via mention prefix; "@Bot <song>" also plays it.
+    # Mention forms: "@Bot count <list>", a plain list, or a reply-mention.
     mention = re.match(rf"^<@!?{bot.user.id}>\s*(.*)$", message.content.strip(), re.S) if bot.user else None
+    if mention and not is_staff(member):
+        return  # mention options are staff-only (Umair, 2026-12-15); no reply
     if mention:
         rest = mention.group(1).strip()
         first = rest.split(None, 1)[0].lower() if rest else ""
@@ -188,11 +206,15 @@ async def on_message(message: discord.Message):
                 print(f"Reply-mention count failed: {type(e).__name__}: {e}", flush=True)
         if rest and first not in bot.all_commands:
             ctx = await bot.get_context(message)
+            if first in ("status", "player"):
+                await send_player_status(ctx, rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else "")
+                return
             items = parse_list(rest)
             if first in ("count", "list", "gino", "gin") or len(items) >= 2:
                 await send_list_count(ctx, rest)
-            else:
-                await play.callback(ctx, query=rest)
+            elif rest:
+                # "@Bot <player name>" -> that player's status in the last list
+                await send_player_status(ctx, rest)
             return
     await bot.process_commands(message)
 
@@ -314,235 +336,6 @@ async def spamword_list(ctx):
     await ctx.send("\n".join(lines[:60]))
 
 
-# ---------------- music ----------------
-queues: dict[int, deque] = defaultdict(deque)
-now_playing: dict[int, dict] = {}
-YTDL_OPTS = {"format": "bestaudio/best", "noplaylist": True, "quiet": True,
-             "default_search": "ytsearch1", "source_address": "0.0.0.0",
-             "retries": 3, "fragment_retries": 3, "socket_timeout": 20}
-FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-               "options": "-vn"}
-
-
-JIOSAAVN_API = "https://jiosaavn-api-privatecvc2.vercel.app/search/songs"
-
-
-def _jiosaavn_search(query: str) -> list:
-    url = JIOSAAVN_API + "?limit=30&query=" + urllib.parse.quote(query)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.load(resp)
-    return (data.get("data") or {}).get("results") or []
-
-
-def _fetch_jiosaavn(query: str) -> dict:
-    clean = re.sub(r"\bby\b", " ", query, flags=re.I).strip()
-    variant = (clean.lower().replace("sakoon", "sukoon")
-               .replace("rajveer", "rajvir"))
-    results, seen = [], set()
-    for q in dict.fromkeys([clean, variant]):
-        for r in _jiosaavn_search(q):
-            if r.get("id") not in seen and r.get("downloadUrl"):
-                seen.add(r.get("id"))
-                results.append(r)
-    if not results:
-        raise RuntimeError("no JioSaavn results")
-    toks = [t for t in re.findall(r"[a-z0-9]+", clean.lower()) if t != "by"]
-
-    def norm(x: str) -> str:
-        return x.lower().replace("sukoon", "sakoon").replace("rajvir", "rajveer")
-
-    def score(r) -> float:
-        title, artist = norm(r.get("name", "")), norm(r.get("primaryArtists", ""))
-        sc = 0.0
-        for t in toks:
-            if re.search(r"\b" + re.escape(t) + r"\b", title):
-                sc += 10
-            if re.search(r"\b" + re.escape(t) + r"\b", artist):
-                sc += 12
-        if title.strip() in toks:
-            sc += 25
-        sc -= max(0, len(title.split()) - 2) * 3
-        try:
-            import math
-            sc += min(math.log10(int(r.get("playCount") or 1)), 7)
-        except Exception:  # noqa: BLE001
-            pass
-        return sc
-
-    best = max(results, key=score)
-    urls = [d for d in best["downloadUrl"] if d.get("link")]
-    # 160kbps is plenty for Discord voice and starts faster than 320kbps.
-    pick = next((d for d in urls if d.get("quality") == "160kbps"), urls[-1])
-    title = best.get("name", query)
-    artist = best.get("primaryArtists", "")
-    return {"title": f"{title} - {artist}" if artist else title,
-            "url": pick["link"], "webpage": best.get("url", ""),
-            "duration": best.get("duration")}
-
-
-async def fetch_track(query: str) -> dict:
-    loop = asyncio.get_running_loop()
-    if query.startswith(("http://", "https://")):
-        with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-            info = await loop.run_in_executor(None, lambda: ydl.extract_info(query, download=False))
-    else:
-        try:  # JioSaavn first: direct audio stream, no bot-block on hosting IPs
-            return await loop.run_in_executor(None, lambda: _fetch_jiosaavn(query))
-        except Exception as js_err:  # noqa: BLE001
-            print(f"JioSaavn fetch failed ({js_err}); trying SoundCloud", flush=True)
-        try:
-            with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-                info = await loop.run_in_executor(
-                    None, lambda: ydl.extract_info(f"scsearch1:{query}", download=False))
-        except Exception as sc_err:  # noqa: BLE001
-            print(f"SoundCloud fetch failed ({sc_err}); trying YouTube", flush=True)
-            with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-                info = await loop.run_in_executor(None, lambda: ydl.extract_info(query, download=False))
-    if "entries" in info:
-        entries = [e for e in info["entries"] if e and e.get("url")]
-        if not entries:
-            raise RuntimeError("no playable entry in search results")
-        info = entries[0]
-    return {"title": info.get("title", query), "url": info["url"],
-            "webpage": info.get("webpage_url", ""), "duration": info.get("duration")}
-
-
-def play_next(guild: discord.Guild):
-    vc = guild.voice_client
-    if not vc or not queues[guild.id]:
-        now_playing.pop(guild.id, None)
-        return
-    track = queues[guild.id].popleft()
-    now_playing[guild.id] = track
-    try:
-        import imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:  # noqa: BLE001
-        ffmpeg_exe = "ffmpeg"
-    print(f"Playing {track['title']!r} with ffmpeg={ffmpeg_exe} "
-          f"opus_loaded={discord.opus.is_loaded()}", flush=True)
-    # Download the audio first, then play the local file. Streaming straight
-    # from the CDN can stall silently on some hosting networks.
-    local_path = track.get("local_path")
-    if local_path and os.path.exists(local_path):
-        source = discord.FFmpegOpusAudio(local_path, executable=ffmpeg_exe,
-                                         options="-vn")
-    else:
-        source = discord.FFmpegOpusAudio(track["url"], executable=ffmpeg_exe,
-                                         **FFMPEG_OPTS)
-
-    def _after(err):
-        if err:
-            print(f"Voice playback error: {err!r}", flush=True)
-        play_next(guild)
-
-    vc.play(source, after=_after)
-
-
-async def ensure_voice(ctx) -> bool:
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.send("🎧 Join a voice channel first, then play a song.")
-        return False
-    if ctx.voice_client is None:
-        try:
-            await ctx.author.voice.channel.connect(timeout=30, reconnect=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"Voice connect failed: {type(e).__name__}: {e}", flush=True)
-            await ctx.send("❌ Could not join the voice channel. Check the bot Connect/Speak permission.")
-            return False
-    elif ctx.voice_client.channel != ctx.author.voice.channel:
-        await ctx.voice_client.move_to(ctx.author.voice.channel)
-    return True
-
-
-@bot.command(help="Play a song by name or YouTube link")
-async def play(ctx, *, query: str):
-    if not await ensure_voice(ctx):
-        return
-    try:
-        track = await fetch_track(query)
-    except Exception as e:  # noqa: BLE001
-        print(f"fetch_track failed for {query!r}: {type(e).__name__}: {e}", flush=True)
-        await ctx.send("❌ Song not found, try another name.")
-        return
-    try:  # pre-download so playback does not depend on CDN streaming
-        import tempfile
-        fd, path = tempfile.mkstemp(suffix=".audio")
-        os.close(fd)
-        def _download():
-            req = urllib.request.Request(track["url"],
-                                         headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-            return os.path.getsize(path)
-        size = await asyncio.get_running_loop().run_in_executor(None, _download)
-        print(f"Downloaded {track['title']!r}: {size} bytes", flush=True)
-        if size > 10000:
-            track["local_path"] = path
-    except Exception as dl_err:  # noqa: BLE001
-        print(f"Pre-download failed ({dl_err}); streaming instead", flush=True)
-    queues[ctx.guild.id].append(track)
-    if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
-        await ctx.send(f"➕ Added to queue: **{track['title']}** (position {len(queues[ctx.guild.id])})")
-    else:
-        play_next(ctx.guild)
-        await ctx.send(f"🎵 Now playing: **{track['title']}**")
-
-
-@bot.command(help="Skip current song")
-async def skip(ctx):
-    if ctx.voice_client and ctx.voice_client.is_playing():
-        ctx.voice_client.stop()
-        await ctx.send("⏭️ Skipped.")
-    else:
-        await ctx.send("Nothing is playing.")
-
-
-@bot.command(help="Pause music")
-async def pause(ctx):
-    if ctx.voice_client and ctx.voice_client.is_playing():
-        ctx.voice_client.pause()
-        await ctx.send("⏸️ Paused.")
-
-
-@bot.command(help="Resume music")
-async def resume(ctx):
-    if ctx.voice_client and ctx.voice_client.is_paused():
-        ctx.voice_client.resume()
-        await ctx.send("▶️ Resumed.")
-
-
-@bot.command(help="Stop music and clear queue")
-async def stop(ctx):
-    queues[ctx.guild.id].clear()
-    if ctx.voice_client:
-        ctx.voice_client.stop()
-    await ctx.send("⏹️ Stopped, queue cleared.")
-
-
-@bot.command(help="Show music queue")
-async def queue(ctx):
-    q = queues[ctx.guild.id]
-    current = now_playing.get(ctx.guild.id)
-    lines = [f"🎵 Now: **{current['title']}**"] if current else ["🎵 Nothing is playing right now."]
-    lines += [f"{i}. {t['title']}" for i, t in enumerate(q, 1)]
-    await ctx.send("\n".join(lines[:20]))
-
-
-@bot.command(help="Bot leaves voice channel")
-async def leave(ctx):
-    if ctx.voice_client:
-        queues[ctx.guild.id].clear()
-        await ctx.voice_client.disconnect()
-        await ctx.send("👋 Left the voice channel.")
-
-
-
 # ---------------- list counter ----------------
 # Umair's List Counting Rules:
 # 1 line/bullet = 1 item; 2 commas in a line split items; 3 empty lines skipped;
@@ -645,6 +438,67 @@ def parse_slot_list(text: str):
     return sections if found else None
 
 
+
+def _players_key(ctx) -> str:
+    return f"players:{ctx.guild.id if ctx.guild else 0}:{ctx.channel.id}"
+
+
+def _save_last_players(ctx, players: dict, list_no=None):
+    """Remember the last counted list's players for status lookups."""
+    state = _load_state()
+    state[_players_key(ctx)] = {"players": players, "list_no": list_no,
+                                "updated": time.time()}
+    _save_state(state)
+
+
+def player_status_text(ctx, name: str) -> str:
+    """English status reply for one player from the last counted list."""
+    name = name.strip().strip("*_ ")
+    if not name:
+        return "📋 Mention me with a player name, e.g. `@Bot Nasir`."
+    state = _load_state()
+    entry = state.get(_players_key(ctx))
+    if not isinstance(entry, dict) or not entry.get("players"):
+        # Fall back to the most recently counted list anywhere in this server,
+        # so status also works when asked in a different channel.
+        prefix = f"players:{ctx.guild.id if ctx.guild else 0}:"
+        candidates = [v for k, v in state.items()
+                      if k.startswith(prefix) and isinstance(v, dict) and v.get("players")]
+        entry = max(candidates, key=lambda v: v.get("updated", 0), default=None)
+    if not isinstance(entry, dict) or not entry.get("players"):
+        return "📋 No list has been counted yet. Send a list first, then ask for a player."
+    players = entry["players"]
+    key = _norm(re.sub(r"\s+\d+$", "", name)).lower()
+    hit = players.get(key)
+    if hit is None:  # unique partial match, e.g. first name only
+        matches = [v for k, v in players.items() if key in k]
+        hit = matches[0] if len(matches) == 1 else None
+    if hit is None:
+        return f"❌ **{name}** is not in the last list."
+    list_no = entry.get("list_no")
+    sides = []
+    if hit.get("win"):
+        sides.append("On Win")
+    if hit.get("lose"):
+        sides.append("On Lose")
+    lines = [f"List # {list_no}" if list_no else "Last List"]
+    lines += hit.get("entries") or [hit["display"]]
+    if sides:
+        lines.append(f"Status: {' & '.join(sides)}")
+    lines.append(f"Win: {hit.get('win', 0)}")
+    lines.append(f"Lose: {hit.get('lose', 0)}")
+    return "\n".join(lines)
+
+
+async def send_player_status(ctx, name: str):
+    # Player status is for server staff only (Umair, 2026-12-15).
+    member = getattr(ctx, "author", None)
+    if not is_staff(member):
+        await ctx.send("🚫 Only server staff can check player status.")
+        return
+    await ctx.send(player_status_text(ctx, name))
+
+
 async def send_slot_count(ctx, text: str, sections):
     """Umair's output format (2026-12-14):
     @everyone @here
@@ -688,6 +542,20 @@ async def send_slot_count(ctx, text: str, sections):
     else:
         result_line = f"Unequal List 🤩🥳🎉🎊\nLose is more by {lose_total - win_total}"
 
+    players = {}
+    for side, slots in (("win", win), ("lose", lose)):
+        for slot, n in slots:
+            base = re.sub(r"\s+\d+$", "", n)
+            k = _norm(base).lower()
+            p = players.setdefault(k, {"display": display[k], "positions": [],
+                                       "entries": [], "win": 0, "lose": 0})
+            p["positions"].append(f"{side.capitalize()} {slot}")
+            mark = "✅" if side == "win" else "❎"
+            p["entries"].append(f"{slot:02d}{mark}{n}")  # same format as in the list
+            p[side] += weight(n)
+    _m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
+    _save_last_players(ctx, players, _m.group(1) if _m else None)
+
     lines = ["@everyone @here"]
     m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
     if m:
@@ -726,6 +594,16 @@ async def send_list_count(ctx, text: str):
     state[key] = {"last": start + len(items) - 1, "updated": time.time()}
     _save_state(state)
 
+    players = {}
+    for i, item in enumerate(items):
+        base = re.sub(r"\s+\d+$", "", item)
+        k = _norm(base).lower()
+        p = players.setdefault(k, {"display": base, "positions": [], "entries": [],
+                                   "win": 0, "lose": 0})
+        p["positions"].append(f"Number {start + i}")
+        p["entries"].append(f"{start + i}. {item}")
+    _save_last_players(ctx, players, None)
+
     lines = [f"{start + i}. {item}" for i, item in enumerate(items)]
     lines.append(f"Total = {len(items)}")       # Rule 6
     if list_type != "general":
@@ -753,6 +631,8 @@ async def send_list_count(ctx, text: str):
 
 @bot.command(help="Count items in a list", aliases=["list", "gino"])
 async def count(ctx, *, text: str = ""):
+    if not is_staff(getattr(ctx, "author", None)):
+        return  # list counting is staff-only; no reply to others
     low = text.strip().lower()
     if low in ("reset", "restart", "zero", "off", "list off", "band"):
         state = _load_state()
@@ -767,6 +647,11 @@ async def count(ctx, *, text: str = ""):
 
 
 # ---------------- general ----------------
+@bot.command(help="Show a player's status in the last list")
+async def status(ctx, *, name: str = ""):
+    await send_player_status(ctx, name)
+
+
 @bot.command(help="Check bot speed")
 async def ping(ctx):
     await ctx.send(f"🏓 Pong! {round(bot.latency * 1000)}ms")
@@ -775,15 +660,14 @@ async def ping(ctx):
 @bot.command(help="Show all commands")
 async def help(ctx):
     embed = discord.Embed(title="🤖 Bot Commands", color=discord.Color.blurple())
-    embed.add_field(name="🎵 Music", inline=False, value=(
-        f"`{PREFIX}play <song>` play/queue • `{PREFIX}skip` • `{PREFIX}pause` • `{PREFIX}resume` • `{PREFIX}stop` • `{PREFIX}queue` • `{PREFIX}leave`"))
     embed.add_field(name="🛡️ Moderation (mods only)", inline=False, value=(
         f"`{PREFIX}kick @user` • `{PREFIX}ban @user` • `{PREFIX}unban <id>` • `{PREFIX}mute @user <minutes>` • "
         f"`{PREFIX}unmute @user` • `{PREFIX}clear <n>` • `{PREFIX}slowmode <sec>` • `{PREFIX}lock` / `{PREFIX}unlock` • "
         f"`{PREFIX}spamword add/remove/list`"))
     embed.add_field(name="📋 List Counter", inline=False, value=(
         f"`{PREFIX}count` followed by a list, mention the bot with a list, or reply to a list and mention the bot — "
-        "the bot will count it and send the result."))
+        "the bot will count it and send the result. "
+        f"Mention the bot with a player name (or `{PREFIX}status <name>`) to see that player's list status."))
     embed.add_field(name="👋 Auto", inline=False, value=(
         "New member welcome message • anti-spam (fast/repeat/invite-link messages auto-delete, "
         "heavy spam = 1 minute timeout)"))
