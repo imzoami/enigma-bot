@@ -96,15 +96,20 @@ async def on_ready():
 
 # ---------------- welcome ----------------
 def welcome_channel(guild: discord.Guild):
+    def can_send(ch):
+        return isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages
+
     if WELCOME_CHANNEL_ID:
         ch = guild.get_channel(WELCOME_CHANNEL_ID)
-        if isinstance(ch, discord.TextChannel):
+        if can_send(ch):
             return ch
     for name in ("welcome", "general", "lobby"):
         ch = discord.utils.get(guild.text_channels, name=name)
-        if ch:
+        if can_send(ch):
             return ch
-    return guild.system_channel or (guild.text_channels[0] if guild.text_channels else None)
+    if can_send(guild.system_channel):
+        return guild.system_channel
+    return next((ch for ch in guild.text_channels if can_send(ch)), None)
 
 
 @bot.event
@@ -120,14 +125,20 @@ async def on_member_join(member: discord.Member):
     )
     if member.avatar:
         embed.set_thumbnail(url=member.avatar.url)
-    await ch.send(embed=embed)
+    try:
+        await ch.send(embed=embed)
+    except discord.Forbidden:
+        pass
 
 
 @bot.event
 async def on_member_remove(member: discord.Member):
     ch = welcome_channel(member.guild)
     if ch:
-        await ch.send(f"👋 **{member}** left the server.")
+        try:
+            await ch.send(f"👋 **{member}** left the server.")
+        except discord.Forbidden:
+            pass
 
 
 # ---------------- anti-spam ----------------
