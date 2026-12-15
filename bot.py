@@ -201,6 +201,23 @@ async def on_message(message: discord.Message):
     if mention:
         rest = mention.group(1).strip()
         first = rest.split(None, 1)[0].lower() if rest else ""
+        if message.reference and rest and "\n" not in rest and first not in ("count", "gino", "gin") and (
+                first in ("status", "player")
+                or re.match(r"list\s*#?\s*\d+\s+\S", rest, re.I)
+                or (first != "list" and len(rest.split()) <= 3)):
+            # Reply to an old list + player name: status straight from that
+            # list, even if it was never counted/mentioned before.
+            try:
+                ref = message.reference.resolved
+                if not isinstance(ref, discord.Message):
+                    ref = await message.channel.fetch_message(message.reference.message_id)
+                if ref and parse_slot_list(ref.content) is not None:
+                    ctx = await bot.get_context(message)
+                    query = rest.split(None, 1)[1] if first in ("status", "player") and len(rest.split(None, 1)) > 1 else rest
+                    await ctx.send(status_from_list_text(ctx, ref.content, query))
+                    return
+            except Exception as e:  # noqa: BLE001
+                print(f"Reply-mention status failed: {type(e).__name__}: {e}", flush=True)
         if (not rest or first in ("count", "list", "gino", "gin")) and message.reference:
             # List was sent first, then the bot was mentioned in a reply to it:
             # count the replied-to list message.
@@ -218,6 +235,10 @@ async def on_message(message: discord.Message):
             ctx = await bot.get_context(message)
             if first in ("status", "player"):
                 await send_player_status(ctx, rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else "")
+                return
+            if re.match(r"list\s*#?\s*\d+\s+\S", rest, re.I) and "\n" not in rest:
+                # "@Bot list 41 Asif" -> player status from List # 41
+                await send_player_status(ctx, rest)
                 return
             items = parse_list(rest)
             if first in ("count", "list", "gino", "gin") or len(items) >= 2:
@@ -423,7 +444,7 @@ def parse_list(text: str) -> list[str]:
 
 
 
-SLOT_RE = re.compile(r"^\s*(\d{1,3})\s*[✅❎✔✖]\s*(.*?)\s*$")
+SLOT_RE = re.compile(r"^\s*(\d{1,3})\s*([✅❎✔✖])\s*(.*?)\s*$")
 
 
 def parse_slot_list(text: str):
@@ -435,16 +456,22 @@ def parse_slot_list(text: str):
     for raw in text.splitlines():
         line = raw.strip()
         upper = _norm(line).upper()
-        if "WIN" in upper and "TABLE" in upper:
-            current = "win"; continue
-        if "LOSE" in upper and "TABLE" in upper:
-            current = "lose"; continue
         m = SLOT_RE.match(line)
+        # Heading rule (Umair): NEXT WIN / NEXT LOSE counts whatever comes
+        # after it (TABLES, DAYS, anything). Any non-slot WIN/LOSE heading
+        # switches the section. Sign rule: ✅ = win, ❎ = lose, heading par
+        # bhi aur slot par bhi, taake typing wala heading bhool jaye to bot
+        # sign se pehchan le.
+        if not m and ("LOSE" in upper or line.startswith(("❎", "✖"))):
+            current = "lose"; continue
+        if not m and ("WIN" in upper or line.startswith(("✅", "✔"))):
+            current = "win"; continue
         if m:
             found = True
-            name = m.group(2).strip()
+            name = m.group(3).strip()
             if name:  # empty slot = not counted
-                sections[current or "win"].append((int(m.group(1)), name))
+                side = "lose" if m.group(2) in "❎✖" else "win"
+                sections[side].append((int(m.group(1)), name))
     return sections if found else None
 
 
@@ -454,10 +481,22 @@ def _players_key(ctx) -> str:
 
 
 def _save_last_players(ctx, players: dict, list_no=None):
-    """Remember the last counted list's players for status lookups."""
+    """Remember counted lists for status lookups: last 50 lists per channel,
+    so staff can ask a player's status from an older list by its number."""
     state = _load_state()
-    state[_players_key(ctx)] = {"players": players, "list_no": list_no,
-                                "updated": time.time()}
+    key = _players_key(ctx)
+    entry = {"players": players, "list_no": list_no, "updated": time.time()}
+    old = state.get(key)
+    history = []
+    if isinstance(old, dict):
+        history = old.get("history") or (
+            [{"players": old["players"], "list_no": old.get("list_no"),
+              "updated": old.get("updated", 0)}] if old.get("players") else [])
+    history = [h for h in history if str(h.get("list_no")) != str(list_no)]
+    history.append({"players": players, "list_no": list_no,
+                    "updated": entry["updated"]})
+    entry["history"] = history[-50:]
+    state[key] = entry
     _save_state(state)
 
 
@@ -466,6 +505,17 @@ def player_status_text(ctx, name: str) -> str:
     name = name.strip().strip("*_ ")
     if not name:
         return "📋 Mention me with a player name, e.g. `@Bot Nasir`."
+    # Optional list number: "@Bot Asif 41" or "@Bot Asif list 41" searches
+    # that older list; without a number the last counted list is used.
+    want_list = None
+    m = re.match(r"list\s*#?\s*(\d+)\s+(.+)$", name, re.I)  # "@Bot list 41 Asif"
+    if m:
+        want_list, name = m.group(1), m.group(2).strip()
+    else:
+        m = re.search(r"\s+(?:list\s*#?\s*)?(\d+)\s*$", name, re.I)
+        if m:
+            want_list = m.group(1)
+            name = name[:m.start()].strip()
     state = _load_state()
     entry = state.get(_players_key(ctx))
     if not isinstance(entry, dict) or not entry.get("players"):
@@ -477,6 +527,14 @@ def player_status_text(ctx, name: str) -> str:
         entry = max(candidates, key=lambda v: v.get("updated", 0), default=None)
     if not isinstance(entry, dict) or not entry.get("players"):
         return "📋 No list has been counted yet. Send a list first, then ask for a player."
+    if want_list:
+        history = entry.get("history") or [entry]
+        found = next((h for h in reversed(history)
+                      if str(h.get("list_no")) == want_list), None)
+        if found is None:
+            return (f"❌ List # {want_list} is not saved. "
+                    f"I keep the last 50 counted lists.")
+        entry = found
     players = entry["players"]
     key = _norm(re.sub(r"\s+\d+$", "", name)).lower()
     hit = players.get(key)
@@ -484,7 +542,8 @@ def player_status_text(ctx, name: str) -> str:
         matches = [v for k, v in players.items() if key in k]
         hit = matches[0] if len(matches) == 1 else None
     if hit is None:
-        return f"❌ **{name}** is not in the last list."
+        where = f"List # {entry.get('list_no')}" if entry.get("list_no") else "the last list"
+        return f"❌ **{name}** is not in {where}."
     list_no = entry.get("list_no")
     sides = []
     if hit.get("win"):
@@ -495,8 +554,8 @@ def player_status_text(ctx, name: str) -> str:
     lines += hit.get("entries") or [hit["display"]]
     if sides:
         lines.append(f"Status: {' & '.join(sides)}")
-    lines.append(f"Win: {hit.get('win', 0)}")
-    lines.append(f"Lose: {hit.get('lose', 0)}")
+    lines.append(f"✅️Win: {hit.get('win', 0)}")
+    lines.append(f"❎️Lose: {hit.get('lose', 0)}")
     return "\n".join(lines)
 
 
@@ -506,7 +565,80 @@ async def send_player_status(ctx, name: str):
     if not is_staff(member):
         await ctx.send("🚫 Only server staff can check player status.")
         return
-    await ctx.send(player_status_text(ctx, name))
+    result = player_status_text(ctx, name)
+    m = re.match(r"list\s*#?\s*(\d+)\s+(.+)$", name.strip(), re.I)
+    if m and ("is not saved" in result or "No list has been counted" in result):
+        # List was never counted: search this channel's recent messages for
+        # that List # so staff never has to reply to the old list message.
+        want = m.group(1)
+        try:
+            async for msg in ctx.channel.history(limit=1000):
+                if not msg.content or msg.author.bot:
+                    continue
+                found = re.search(r"list\s*#\s*(\d+)", _norm(msg.content), re.I)
+                if found and found.group(1) == want and parse_slot_list(msg.content):
+                    result = status_from_list_text(ctx, msg.content, name)
+                    break
+            else:
+                result = (f"❌ List # {want} was not found in this channel's "
+                          f"recent messages.")
+        except Exception as e:  # noqa: BLE001
+            print(f"List history search failed: {type(e).__name__}: {e}", flush=True)
+    await ctx.send(result)
+
+
+def extract_list_heading(text: str) -> list[str]:
+    """Copy the exact top heading lines of the given list (Umair: heading
+    har list mein different ho sakti hai, bot wahi copy kare jo diya gaya).
+    Lines before the first NEXT WIN/LOSE heading or first slot, excluding
+    @everyone/@here and List # lines."""
+    heading = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        upper = _norm(line).upper()
+        if SLOT_RE.match(line) or "NEXT WIN" in upper or "NEXT LOSE" in upper:
+            break
+        if "@everyone" in line or "@here" in line:
+            continue
+        if re.search(r"list\s*#\s*\d+", _norm(line), re.I):
+            continue
+        heading.append(line)
+        if len(heading) >= 3:
+            break
+    return heading
+
+
+def _weight(name):
+    m = re.search(r"\s(\d+)$", name)
+    return int(m.group(1)) if m else 1
+
+
+def build_players(sections) -> dict:
+    players = {}
+    for side, slots in (("win", sections["win"]), ("lose", sections["lose"])):
+        for slot, n in slots:
+            base = re.sub(r"\s+\d+$", "", n)
+            k = _norm(base).lower()
+            p = players.setdefault(k, {"display": base, "positions": [],
+                                       "entries": [], "win": 0, "lose": 0})
+            p["positions"].append(f"{side.capitalize()} {slot}")
+            mark = "✅" if side == "win" else "❎"
+            p["entries"].append(f"{slot:02d}{mark} {n}")
+            p[side] += _weight(n)
+    return players
+
+
+def status_from_list_text(ctx, text: str, query: str) -> str:
+    """Player status straight from a list message (old list reply-mention),
+    even if that list was never counted before. Also saves it to history."""
+    sections = parse_slot_list(text)
+    if sections is None:
+        return "❌ That message is not a win/lose list."
+    m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
+    _save_last_players(ctx, build_players(sections), m.group(1) if m else None)
+    return player_status_text(ctx, query)
 
 
 async def send_slot_count(ctx, text: str, sections):
@@ -548,29 +680,19 @@ async def send_slot_count(ctx, text: str, sections):
     if win_total == lose_total:
         result_line = "Equal List 🤩🥳🎉🎊"
     elif win_total > lose_total:
-        result_line = f"Unequal List 🤩🥳🎉🎊\nWin is more by {win_total - lose_total}"
+        result_line = f"Unequal List 😳😏🙄🤦‍♂️\nWin is more by {win_total - lose_total} 😳😏🙄🤦‍♂️"
     else:
-        result_line = f"Unequal List 🤩🥳🎉🎊\nLose is more by {lose_total - win_total}"
+        result_line = f"Unequal List 😳😏🙄🤦‍♂️\nLose is more by {lose_total - win_total} 😳😏🙄🤦‍♂️"
 
-    players = {}
-    for side, slots in (("win", win), ("lose", lose)):
-        for slot, n in slots:
-            base = re.sub(r"\s+\d+$", "", n)
-            k = _norm(base).lower()
-            p = players.setdefault(k, {"display": display[k], "positions": [],
-                                       "entries": [], "win": 0, "lose": 0})
-            p["positions"].append(f"{side.capitalize()} {slot}")
-            mark = "✅" if side == "win" else "❎"
-            p["entries"].append(f"{slot:02d}{mark}{n}")  # same format as in the list
-            p[side] += weight(n)
     _m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    _save_last_players(ctx, players, _m.group(1) if _m else None)
+    _save_last_players(ctx, build_players(sections), _m.group(1) if _m else None)
 
-    lines = ["@everyone @here"]
+    lines = extract_list_heading(text) + ["@everyone @here"]
     m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
     if m:
         lines.append(f"List # {m.group(1)}")
-    lines.append(f"{win_total}W/{lose_total}L 🤩🥳🎉🎊")
+    lines.append(f"{win_total}W/{lose_total}L "
+                 f"{'🤩🥳🎉🎊' if win_total == lose_total else '😳😏🙄🤦‍♂️'}")
     lines.append(result_line)
     if dup:
         lines.append("Duplicate(s) Found 😳😏🙄🤦‍♂️")
