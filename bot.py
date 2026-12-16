@@ -62,16 +62,26 @@ def is_staff(member) -> bool:
 SPAM_WORDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spam_words.json")
 
 
+_SPAM_WORDS_CACHE = None
+
+
 def _load_spam_words() -> dict:
-    try:
-        with open(SPAM_WORDS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001
-        return {}
+    # Cached in memory: har message par disk nahi parhna (Umair).
+    global _SPAM_WORDS_CACHE
+    if _SPAM_WORDS_CACHE is None:
+        try:
+            with open(SPAM_WORDS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _SPAM_WORDS_CACHE = data if isinstance(data, dict) else {}
+        except Exception:  # noqa: BLE001
+            _SPAM_WORDS_CACHE = {}
+    return _SPAM_WORDS_CACHE
 
 
 def _save_spam_words(data: dict) -> None:
+    # File sirf add/remove par likhi jati hai.
+    global _SPAM_WORDS_CACHE
+    _SPAM_WORDS_CACHE = data
     with open(SPAM_WORDS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -91,7 +101,7 @@ def find_spam_word(guild_id: int, content: str):
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
-    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation + list counter"))
+    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
 
 
 # ---------------- welcome ----------------
@@ -99,17 +109,16 @@ def welcome_channel(guild: discord.Guild):
     def can_send(ch):
         return isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages
 
+    # Sirf welcome channel mein message (Umair): welcome channel na ho to
+    # general/lobby ya kisi aur channel mein koi message nahi.
     if WELCOME_CHANNEL_ID:
         ch = guild.get_channel(WELCOME_CHANNEL_ID)
         if can_send(ch):
             return ch
-    for name in ("welcome", "general", "lobby"):
-        ch = discord.utils.get(guild.text_channels, name=name)
-        if can_send(ch):
+    for ch in guild.text_channels:
+        if "welcome" in ch.name.lower() and can_send(ch):
             return ch
-    if can_send(guild.system_channel):
-        return guild.system_channel
-    return next((ch for ch in guild.text_channels if can_send(ch)), None)
+    return None
 
 
 @bot.event
@@ -150,7 +159,7 @@ async def on_message(message: discord.Message):
     # Saved spam words apply to everyone, including mods and the owner.
     spam_word = find_spam_word(message.guild.id, message.content)
     if spam_word and not message.content.strip().lower().startswith(
-            (f"{PREFIX}spamword", f"<@")):
+            f"{PREFIX}spamword"):
         try:
             await message.delete()
         except discord.HTTPException:
@@ -159,7 +168,9 @@ async def on_message(message: discord.Message):
             f"⚠️ {member.mention}, no spamming.")
         await warn.delete(delay=2)
         return
-    if isinstance(member, discord.Member) and not is_mod(member):
+    # Staff/hosts repeat call links and @everyone announcements on purpose:
+    # anti-spam (fast/repeat/invite) never deletes staff messages.
+    if isinstance(member, discord.Member) and not is_mod(member) and not is_staff(member):
         now = time.time()
         times = msg_times[member.id]
         times.append(now)
@@ -196,6 +207,29 @@ async def on_message(message: discord.Message):
             return
     # Mention forms: "@Bot count <list>", a plain list, or a reply-mention.
     mention = re.match(rf"^<@!?{bot.user.id}>\s*(.*)$", message.content.strip(), re.S) if bot.user else None
+    if not mention:
+        # Name form without @: "Enigma 40M list 41" / "Enigma Bot list 41".
+        # Only when a command follows the name; just "Enigma" gets no reply,
+        # and access stays staff-only below (Umair, 2026-12-16).
+        # Bot pehchanta hai apna naam: server mein display name/nickname
+        # change ho jaye to naya naam bhi chalega, purana Enigma bhi.
+        names = {"enigma", "enigma bot"}
+        if bot.user:
+            names.add(bot.user.name.lower())
+            names.add(bot.user.display_name.lower())
+        if message.guild and bot.user:
+            me = message.guild.get_member(bot.user.id)
+            if me:
+                names.add(me.display_name.lower())
+                if me.nick:
+                    names.add(me.nick.lower())
+        alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True) if n)
+        name_m = re.match(rf"^(?:{alt})[\s,:]+(.+)$",
+                          message.content.strip(), re.I | re.S)
+        if name_m and (message.reference or re.match(
+                r"(?:\d+\s*M\b|list\b|count\b|status\b|gino\b|gin\b)",
+                name_m.group(1).strip(), re.I)):
+            mention = name_m
     if mention and not is_staff(member):
         return  # mention options are staff-only (Umair, 2026-12-15); no reply
     if mention:
@@ -203,7 +237,7 @@ async def on_message(message: discord.Message):
         first = rest.split(None, 1)[0].lower() if rest else ""
         if message.reference and rest and "\n" not in rest and first not in ("count", "gino", "gin") and (
                 first in ("status", "player")
-                or re.match(r"list\s*#?\s*\d+\s+\S", rest, re.I)
+                or re.match(r"list\s*#?\s*(?:\d+\s*M\s+)?\d+\s+\S", rest, re.I)
                 or (first != "list" and len(rest.split()) <= 3)):
             # Reply to an old list + player name: status straight from that
             # list, even if it was never counted/mentioned before.
@@ -231,14 +265,22 @@ async def on_message(message: discord.Message):
                     return
             except Exception as e:  # noqa: BLE001
                 print(f"Reply-mention count failed: {type(e).__name__}: {e}", flush=True)
-        if rest and first not in bot.all_commands:
+        if rest and (first not in bot.all_commands
+                     or re.match(r"list\s*#?\s*\d", rest, re.I)):
             ctx = await bot.get_context(message)
             if first in ("status", "player"):
                 await send_player_status(ctx, rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else "")
                 return
-            if re.match(r"list\s*#?\s*\d+\s+\S", rest, re.I) and "\n" not in rest:
-                # "@Bot list 41 Asif" -> player status from List # 41
+            if re.match(r"(?:\d+\s*M\s*)?(?:list\s*#?\s*)?(?:\d+\s*M\s*)?\d+\s+\S", rest, re.I) and "\n" not in rest \
+                    and re.match(r"(?:list\b|\d+\s*M\b)", rest, re.I):
+                # "@Bot 40M 41 Asif" / "@Bot list 41 Asif" -> player status
                 await send_player_status(ctx, rest)
+                return
+            m_full = re.fullmatch(r"(?:(\d+)\s*M\s*)?(?:list\s*#?\s*)?(?:(\d+)\s*M\s*)?(\d+)", rest, re.I)
+            if m_full:
+                # "@Bot list 41" / "@Bot list 40M 41" -> whole list back
+                await send_full_list(ctx, m_full.group(3),
+                                     f"{m_full.group(1) or m_full.group(2)}M" if (m_full.group(1) or m_full.group(2)) else None)
                 return
             items = parse_list(rest)
             if first in ("count", "list", "gino", "gin") or len(items) >= 2:
@@ -359,6 +401,9 @@ async def spamword_remove(ctx, *, word: str):
 
 @spamword.command(name="list", help="List saved spam words")
 async def spamword_list(ctx):
+    if not (isinstance(ctx.author, discord.Member) and is_mod(ctx.author)):
+        await ctx.send("🚫 Only moderators can use this command.")
+        return
     words = guild_spam_words(ctx.guild.id)
     if not words:
         await ctx.send("📋 No spam words saved yet.")
@@ -417,6 +462,14 @@ def detect_list_type(text: str) -> str:
     return "general"
 
 
+def detect_format(text: str):
+    """Table format from the list top, e.g. 20M/40M/50M/100M/200M/500M.
+    Umair: har list ke top par format zaroor likha hota hai, sath M laga hota hai."""
+    head = "\n".join(_norm(text).splitlines()[:5])
+    m = re.search(r"\b(\d+)\s*M\b", head)
+    return f"{m.group(1)}M" if m else None
+
+
 def detect_start(text: str):
     m = re.search(r"\bstart(?:ing)?\s*(?:from|at|=|:)?\s*(\d+)", text, re.I)
     return int(m.group(1)) if m else None
@@ -450,7 +503,7 @@ SLOT_RE = re.compile(r"^\s*(\d{1,3})\s*([✅❎✔✖])\s*(.*?)\s*$")
 def parse_slot_list(text: str):
     """BLITZ-style format: WIN/LOSE sections, numbered slots with ✅/❎, empty slots.
     Returns {'win': [(slot, name)], 'lose': [...]} or None if not this format."""
-    sections = {"win": [], "lose": []}
+    sections = {"win": [], "lose": [], "mistakes": []}
     current = None
     found = False
     for raw in text.splitlines():
@@ -462,15 +515,23 @@ def parse_slot_list(text: str):
         # switches the section. Sign rule: ✅ = win, ❎ = lose, heading par
         # bhi aur slot par bhi, taake typing wala heading bhool jaye to bot
         # sign se pehchan le.
-        if not m and ("LOSE" in upper or line.startswith(("❎", "✖"))):
+        if not m and (re.search(r"\bNEXT\s+LOSE\b|\bLOSE\s+TABLE", upper)
+                      or line.startswith(("❎", "✖"))):
             current = "lose"; continue
-        if not m and ("WIN" in upper or line.startswith(("✅", "✔"))):
+        if not m and (re.search(r"\bNEXT\s+WIN\b|\bWIN\s+TABLE", upper)
+                      or line.startswith(("✅", "✔"))):
             current = "win"; continue
         if m:
             found = True
             name = m.group(3).strip()
             if name:  # empty slot = not counted
-                side = "lose" if m.group(2) in "❎✖" else "win"
+                sign_side = "lose" if m.group(2) in "❎✖" else "win"
+                # Heading hai to count heading se, sign galat ho to mistake
+                # mark karo (Umair). Heading na ho to sign se pehchano.
+                side = current or sign_side
+                if current and sign_side != current:
+                    sections["mistakes"].append(
+                        (int(m.group(1)), name, current, m.group(2)))
                 sections[side].append((int(m.group(1)), name))
     return sections if found else None
 
@@ -480,22 +541,35 @@ def _players_key(ctx) -> str:
     return f"players:{ctx.guild.id if ctx.guild else 0}:{ctx.channel.id}"
 
 
-def _save_last_players(ctx, players: dict, list_no=None):
-    """Remember counted lists for status lookups: last 50 lists per channel,
-    so staff can ask a player's status from an older list by its number."""
+def _save_last_players(ctx, players: dict, list_no=None, text=None):
+    """Remember counted lists for status lookups: last 100 lists per format,
+    so staff can ask a player's status from an older list by its number.
+    Full list text is saved too, so staff can get the whole list back."""
     state = _load_state()
     key = _players_key(ctx)
-    entry = {"players": players, "list_no": list_no, "updated": time.time()}
+    entry = {"players": players, "list_no": list_no, "updated": time.time(),
+             "text": text, "format": detect_format(text) if text else None}
     old = state.get(key)
     history = []
     if isinstance(old, dict):
         history = old.get("history") or (
             [{"players": old["players"], "list_no": old.get("list_no"),
               "updated": old.get("updated", 0)}] if old.get("players") else [])
-    history = [h for h in history if str(h.get("list_no")) != str(list_no)]
+    history = [h for h in history if not (
+        str(h.get("list_no")) == str(list_no)
+        and h.get("format") == entry["format"])]
     history.append({"players": players, "list_no": list_no,
-                    "updated": entry["updated"]})
-    entry["history"] = history[-50:]
+                    "updated": entry["updated"], "text": text,
+                    "format": entry["format"]})
+    # Last 100 lists per format (Umair), each format saved separately.
+    by_format: dict = {}
+    for h in history:
+        by_format.setdefault(h.get("format"), []).append(h)
+    kept = []
+    for items in by_format.values():
+        kept += items[-100:]
+    kept.sort(key=lambda h: h.get("updated", 0))
+    entry["history"] = kept
     state[key] = entry
     _save_state(state)
 
@@ -508,14 +582,20 @@ def player_status_text(ctx, name: str) -> str:
     # Optional list number: "@Bot Asif 41" or "@Bot Asif list 41" searches
     # that older list; without a number the last counted list is used.
     want_list = None
-    m = re.match(r"list\s*#?\s*(\d+)\s+(.+)$", name, re.I)  # "@Bot list 41 Asif"
+    want_format = None
+    # "@Bot 40M 41 Asif" / "@Bot list 40M 41 Asif" / "@Bot list 41 Asif"
+    m = re.match(r"(?:(\d+)\s*M\s*)?(?:list\s*#?\s*)?(?:(\d+)\s*M\s*)?(\d+)\s+(.+)$", name, re.I) \
+        if re.match(r"(?:list\b|\d+\s*M\b)", name, re.I) else None
     if m:
-        want_list, name = m.group(1), m.group(2).strip()
+        want_format = f"{m.group(1) or m.group(2)}M" if (m.group(1) or m.group(2)) else None
+        want_list, name = m.group(3), m.group(4).strip()
     else:
         m = re.search(r"\s+(?:list\s*#?\s*)?(\d+)\s*$", name, re.I)
         if m:
             want_list = m.group(1)
             name = name[:m.start()].strip()
+    if want_list and not want_format:
+        want_format = channel_format(ctx)
     state = _load_state()
     entry = state.get(_players_key(ctx))
     if not isinstance(entry, dict) or not entry.get("players"):
@@ -528,12 +608,13 @@ def player_status_text(ctx, name: str) -> str:
     if not isinstance(entry, dict) or not entry.get("players"):
         return "📋 No list has been counted yet. Send a list first, then ask for a player."
     if want_list:
-        history = entry.get("history") or [entry]
-        found = next((h for h in reversed(history)
-                      if str(h.get("list_no")) == want_list), None)
+        found = next((h for h in reversed(_all_saved_entries(ctx))
+                      if str(h.get("list_no")) == want_list
+                      and (not want_format or not h.get("format")
+                           or h["format"] == want_format)), None)
         if found is None:
             return (f"❌ List # {want_list} is not saved. "
-                    f"I keep the last 50 counted lists.")
+                    f"I keep the last 100 counted lists per format.")
         entry = found
     players = entry["players"]
     key = _norm(re.sub(r"\s+\d+$", "", name)).lower()
@@ -559,6 +640,106 @@ def player_status_text(ctx, name: str) -> str:
     return "\n".join(lines)
 
 
+def channel_format(ctx):
+    """Format running in this channel, from its last counted list.
+    Umair: har format ka alag channel hai; us channel mein sirf wahi format."""
+    state = _load_state()
+    entry = state.get(_players_key(ctx))
+    if isinstance(entry, dict):
+        for h in reversed(entry.get("history") or [entry]):
+            if h.get("format"):
+                return h["format"]
+    return None
+
+
+def _all_saved_entries(ctx):
+    state = _load_state()
+    prefix = f"players:{ctx.guild.id if ctx.guild else 0}:"
+    entries = []
+    for k, v in state.items():
+        if k.startswith(prefix) and isinstance(v, dict):
+            entries += v.get("history") or [v]
+    return entries
+
+
+def saved_list_text(ctx, want: str, fmt=None):
+    """Full text of a saved list by number (+format), or None."""
+    fmt = fmt or channel_format(ctx)
+    for h in reversed(_all_saved_entries(ctx)):
+        if str(h.get("list_no")) != str(want) or not h.get("text"):
+            continue
+        if fmt and h.get("format") and h["format"] != fmt:
+            continue
+        return h["text"]
+    return None
+
+
+async def _search_channel(channel, want: str, fmt=None):
+    async for msg in channel.history(limit=1000):
+        if not msg.content or msg.author.bot:
+            continue
+        found = re.search(r"list\s*#\s*(\d+)", _norm(msg.content), re.I)
+        if not found or found.group(1) != want or not parse_slot_list(msg.content):
+            continue
+        if fmt and detect_format(msg.content) not in (fmt, None):
+            continue
+        if fmt and detect_format(msg.content) is None:
+            continue
+        return msg.content
+    return None
+
+
+async def find_list_in_channel(ctx, want: str, fmt=None):
+    """Search for an uncounted List #: this channel first (its own format),
+    then, when a format is named, the other channels of the server."""
+    fmt = fmt or channel_format(ctx)
+    try:
+        text = await _search_channel(ctx.channel, want, fmt)
+        if text:
+            return text
+        if fmt and ctx.guild:
+            for channel in ctx.guild.text_channels:
+                if channel.id == ctx.channel.id:
+                    continue
+                try:
+                    text = await _search_channel(channel, want, fmt)
+                except Exception:  # noqa: BLE001 - no access to that channel
+                    continue
+                if text:
+                    return text
+    except Exception as e:  # noqa: BLE001
+        print(f"List history search failed: {type(e).__name__}: {e}", flush=True)
+    return None
+
+
+async def send_full_list(ctx, want: str, fmt=None):
+    """@Bot list 41 (no player name): send the whole List # 41 back.
+    In a format channel only that format; elsewhere "@Bot list 40M 41"."""
+    member = getattr(ctx, "author", None)
+    if not is_staff(member):
+        return
+    text = saved_list_text(ctx, want, fmt)
+    if not text:
+        text = await find_list_in_channel(ctx, want, fmt)
+        if text:
+            sections = parse_slot_list(text)
+            _save_last_players(ctx, build_players(sections), want, text)
+    if not text:
+        await ctx.send(f"❌ List # {want} was not found in this channel's "
+                       f"recent messages.")
+        return
+    # Send in chunks under Discord's 2000-character limit, mentions off so
+    # the copied @everyone/@here in the list does not ping everyone again.
+    chunk = ""
+    for line in text.splitlines():
+        if len(chunk) + len(line) + 1 > 1900:
+            await ctx.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await ctx.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def send_player_status(ctx, name: str):
     # Player status is for server staff only (Umair, 2026-12-15).
     member = getattr(ctx, "author", None)
@@ -566,24 +747,19 @@ async def send_player_status(ctx, name: str):
         await ctx.send("🚫 Only server staff can check player status.")
         return
     result = player_status_text(ctx, name)
-    m = re.match(r"list\s*#?\s*(\d+)\s+(.+)$", name.strip(), re.I)
+    m = re.match(r"(?:(\d+)\s*M\s*)?(?:list\s*#?\s*)?(?:(\d+)\s*M\s*)?(\d+)\s+(.+)$", name.strip(), re.I) \
+        if re.match(r"(?:list\b|\d+\s*M\b)", name.strip(), re.I) else None
     if m and ("is not saved" in result or "No list has been counted" in result):
-        # List was never counted: search this channel's recent messages for
-        # that List # so staff never has to reply to the old list message.
-        want = m.group(1)
-        try:
-            async for msg in ctx.channel.history(limit=1000):
-                if not msg.content or msg.author.bot:
-                    continue
-                found = re.search(r"list\s*#\s*(\d+)", _norm(msg.content), re.I)
-                if found and found.group(1) == want and parse_slot_list(msg.content):
-                    result = status_from_list_text(ctx, msg.content, name)
-                    break
-            else:
-                result = (f"❌ List # {want} was not found in this channel's "
-                          f"recent messages.")
-        except Exception as e:  # noqa: BLE001
-            print(f"List history search failed: {type(e).__name__}: {e}", flush=True)
+        # List was never counted: search channel messages for that List #
+        # (this channel's format, or the named format in other channels).
+        want = m.group(3)
+        fmt = f"{m.group(1) or m.group(2)}M" if (m.group(1) or m.group(2)) else None
+        found_text = await find_list_in_channel(ctx, want, fmt)
+        if found_text:
+            result = status_from_list_text(ctx, found_text, name)
+        else:
+            result = (f"❌ List # {want} was not found in this channel's "
+                      f"recent messages.")
     await ctx.send(result)
 
 
@@ -637,7 +813,7 @@ def status_from_list_text(ctx, text: str, query: str) -> str:
     if sections is None:
         return "❌ That message is not a win/lose list."
     m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    _save_last_players(ctx, build_players(sections), m.group(1) if m else None)
+    _save_last_players(ctx, build_players(sections), m.group(1) if m else None, text)
     return player_status_text(ctx, query)
 
 
@@ -685,7 +861,7 @@ async def send_slot_count(ctx, text: str, sections):
         result_line = f"Unequal List 😳😏🙄🤦‍♂️\nLose is more by {lose_total - win_total} 😳😏🙄🤦‍♂️"
 
     _m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    _save_last_players(ctx, build_players(sections), _m.group(1) if _m else None)
+    _save_last_players(ctx, build_players(sections), _m.group(1) if _m else None, text)
 
     lines = extract_list_heading(text) + ["@everyone @here"]
     m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
@@ -700,6 +876,11 @@ async def send_slot_count(ctx, text: str, sections):
             lines.append(f"{display[k]} - On {join_positions(v)}")
     else:
         lines.append("No Duplicate Found 🤩🥳🎉🎊")
+    mistakes = sections.get("mistakes") or []
+    if mistakes:
+        lines.append(f"Sign Mistake(s) Found: {len(mistakes)} 😳😏🙄🤦‍♂️")
+        for slot, name, side, sign in mistakes:
+            lines.append(f"{slot:02d}{sign} {name} - On {side.title()}, wrong sign")
     await ctx.send("\n".join(lines))
 
 
@@ -766,6 +947,12 @@ async def count(ctx, *, text: str = ""):
     if not is_staff(getattr(ctx, "author", None)):
         return  # list counting is staff-only; no reply to others
     low = text.strip().lower()
+    m_full = re.fullmatch(r"(?:(\d+)\s*m\s+)?#?(\d+)", low)
+    if m_full:
+        # "!list 41" / "!list 40M 41" -> send the whole list back
+        await send_full_list(ctx, m_full.group(2),
+                             f"{m_full.group(1)}M" if m_full.group(1) else None)
+        return
     if low in ("reset", "restart", "zero", "off", "list off", "band"):
         state = _load_state()
         prefix = f"{ctx.guild.id if ctx.guild else 0}:{ctx.channel.id}:"
@@ -791,18 +978,25 @@ async def ping(ctx):
 
 @bot.command(help="Show all commands")
 async def help(ctx):
+    # Help shows the commands only, publicly (Umair, 2026-12-16).
+    # The process behind them is never explained.
     embed = discord.Embed(title="🤖 Bot Commands", color=discord.Color.blurple())
+    embed.add_field(name="📋 List (staff only)", inline=False, value=(
+        "Reply to a list and mention the bot — count that list\n"
+        "Mention the bot with a list — count it\n"
+        "`@Bot list [number]` — get an old list in this channel\n"
+        "`@Bot list [number] [player name]` — player status in this channel\n"
+        "`@Bot [format] list [number]` — get that list from another channel\n"
+        "`@Bot [format] list [number] [player name]` — player status\n"
+        f"`{PREFIX}status <player name>` — player status"))
     embed.add_field(name="🛡️ Moderation (mods only)", inline=False, value=(
         f"`{PREFIX}kick @user` • `{PREFIX}ban @user` • `{PREFIX}unban <id>` • `{PREFIX}mute @user <minutes>` • "
         f"`{PREFIX}unmute @user` • `{PREFIX}clear <n>` • `{PREFIX}slowmode <sec>` • `{PREFIX}lock` / `{PREFIX}unlock` • "
         f"`{PREFIX}spamword add/remove/list`"))
-    embed.add_field(name="📋 List Counter", inline=False, value=(
-        f"`{PREFIX}count` followed by a list, mention the bot with a list, or reply to a list and mention the bot — "
-        "the bot will count it and send the result. "
-        f"Mention the bot with a player name (or `{PREFIX}status <name>`) to see that player's list status."))
+    embed.add_field(name="⚙️ General", inline=False, value=(
+        f"`{PREFIX}help` — all commands • `{PREFIX}ping` — bot speed"))
     embed.add_field(name="👋 Auto", inline=False, value=(
-        "New member welcome message • anti-spam (fast/repeat/invite-link messages auto-delete, "
-        "heavy spam = 1 minute timeout)"))
+        "New member welcome message • anti-spam auto-delete"))
     await ctx.send(embed=embed)
 
 
