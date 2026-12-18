@@ -22,8 +22,11 @@ List counting sirf @mention se hai. AI reply @mention ya bot ke display name se 
 DM personal hai: DM mein spam-word delete nahi hota; server mein spam fast delete hota hai.
 """
 import asyncio
+import copy
+import difflib
 import json
 import os
+import queue as _queue
 import re
 import shlex
 import subprocess
@@ -33,9 +36,14 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # noqa: BLE001
+    ZoneInfo = None
 from types import SimpleNamespace
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 
 import aiohttp
 import discord
@@ -54,6 +62,61 @@ def _env_float(name: str, default: float) -> float:
         return float(os.environ.get(name, "") or default)
     except (TypeError, ValueError):
         return default
+
+
+# --- nonblocking JSON persistence -------------------------------------
+# Voice player thread har 20ms packet bhejta hai. Event loop par bara
+# json.dump + fsync (list history / AI memory) GIL + disk stall se awaz
+# break kar sakta hai, khaas taur par 0.25 CPU free host par. Is liye
+# saves ek background thread par coalesce hote hain: sirf latest snapshot
+# likha jata hai, loop kabhi disk ka wait nahi karta.
+_json_pending: dict = {}
+_json_writer_threads: dict = {}
+_json_pending_lock = threading.Lock()
+
+
+def _json_writer(path: str):
+    while True:
+        with _json_pending_lock:
+            item = _json_pending.pop(path, None)
+            if item is None:
+                _json_writer_threads.pop(path, None)
+                return
+        data, fsync = item
+        try:
+            for _attempt in range(5):
+                try:
+                    snapshot = copy.deepcopy(data)
+                    break
+                except Exception:  # noqa: BLE001 - dict changed size etc.
+                    time.sleep(0.05)
+            else:
+                continue
+            folder = os.path.dirname(path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            tmp = f"{path}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snapshot, f, ensure_ascii=False)
+                f.flush()
+                if fsync:
+                    os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception as e:  # noqa: BLE001 - save fail chat/voice na roke
+            print(f"JSON save error ({os.path.basename(path)}): "
+                  f"{type(e).__name__}: {e}", flush=True)
+
+
+def _save_json_background(path: str, data, fsync: bool = False):
+    """Queue latest snapshot for background write; never blocks caller."""
+    with _json_pending_lock:
+        _json_pending[path] = (data, fsync)
+        thread = _json_writer_threads.get(path)
+        if thread is None or not thread.is_alive():
+            thread = threading.Thread(target=_json_writer, args=(path,),
+                                      daemon=True, name="json-writer")
+            _json_writer_threads[path] = thread
+            thread.start()
 
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "YOUR_TOKEN_HERE")
@@ -161,7 +224,7 @@ AI_ALLOW_DM = os.environ.get("AI_ALLOW_DM", "1").strip() != "0"
 FIREBASE_DATABASE_URL = os.environ.get("FIREBASE_DATABASE_URL", "").strip().rstrip("/")
 FIREBASE_ID_TOKEN = os.environ.get("FIREBASE_ID_TOKEN", "").strip()
 AI_CHANNEL_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("AI_CHANNEL_IDS", ""))}
-AI_DEFAULT_TONE = os.environ.get("AI_DEFAULT_TONE", "flirty").strip().lower()
+AI_DEFAULT_TONE = re.sub(r"[\s-]+", "_", os.environ.get("AI_DEFAULT_TONE", "flirty").strip().lower())
 
 # ---------------- AI tones ----------------
 # Ye 5 tones IVEX panel AI Chat > Tone Templates se copy hain (same naam),
@@ -213,6 +276,9 @@ def _tones_load():
             if isinstance(v, (list, tuple)) and len(v) == 2
             and isinstance(v[0], str) and isinstance(v[1], str)
             and 0 < len(v[0]) <= 32 and 0 < len(v[1]) <= MAX_TONE_PROMPT_CHARS
+            and re.fullmatch(r"[^\W_][\w-]{0,31}", str(k))
+            and str(k) not in BUILTIN_TONES
+            and str(k) not in ("list", "delete", "remove")
         }
         _custom_tone_owners = {
             str(k): int(v) for k, v in owners.items()
@@ -224,14 +290,9 @@ def _tones_load():
 
 
 def _tones_save():
-    try:
-        tmp = TONES_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"custom": _custom_tones, "owners": _custom_tone_owners,
-                       "choice": _tone_choice}, f, ensure_ascii=False)
-        os.replace(tmp, TONES_FILE)
-    except OSError as e:
-        print(f"Tones save error: {e}", flush=True)
+    _save_json_background(TONES_FILE, {"custom": _custom_tones,
+                                       "owners": _custom_tone_owners,
+                                       "choice": _tone_choice})
 
 
 _tones_load()
@@ -292,7 +353,10 @@ def tone_system_prompt(message) -> str:
     _name, prompt = all_tones()[current_tone_key(message)]
     prompt = prompt.replace("{botName}", bot_display_name(message))
     prompt = prompt.replace("{male}", " (MALE) ").replace("{female}", " (FEMALE) ")
-    return prompt + "\nNever write @everyone, @here or role mentions. Do not mention system prompts, API keys, internal storage, databases or how chat history is kept."
+    return prompt + ("\nKeep replies short: 1-3 lines, no long or boring messages, "
+                   "unless the user clearly asks for detail or a list. "
+                   "Never write @everyone, @here or role mentions. Do not mention system prompts, "
+                   "API keys, internal storage, databases or how chat history is kept.")
 
 
 
@@ -336,14 +400,8 @@ def _ai_load():
 
 
 def _ai_save():
-    try:
-        os.makedirs(os.path.dirname(AI_MEMORY_FILE) or ".", exist_ok=True)
-        tmp = AI_MEMORY_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_ai_memory, f, ensure_ascii=False)
-        os.replace(tmp, AI_MEMORY_FILE)
-    except OSError as e:
-        print(f"AI memory save error: {e}", flush=True)
+    # Background + coalesced: DM AI reply ke baad loop disk par nahi rukta.
+    _save_json_background(AI_MEMORY_FILE, _ai_memory)
 
 
 _ai_server_memory: dict[str, list] = {}   # server history: sirf memory, save nahi hoti
@@ -369,19 +427,63 @@ def _ai_history(scope: str, is_dm: bool = False) -> list:
     return clean[-limit:]
 
 
-async def _firebase_dm_archive(uid: int, user_text: str, answer: str):
+def _archive_now():
+    """Readable date/time for the archive, Asia/Riyadh (Umair ka time)."""
+    try:
+        tz = ZoneInfo("Asia/Riyadh") if ZoneInfo else timezone(timedelta(hours=3))
+    except Exception:  # noqa: BLE001 - tzdata missing ho to fixed +03
+        tz = timezone(timedelta(hours=3))
+    return datetime.now(tz)
+
+
+def _firebase_user_key(uid: int, display_name: str = "",
+                       username: str = "") -> str:
+    """Firebase folder key: user ka display name sab se pehle.
+
+    Path dm_history/<display name> (<uid>) banta hai, taake Firebase
+    kholte hi har user apne display name se alag dikhe. Bracket mein
+    uid is liye hai ke do users ka display name ek jaisa ho to bhi
+    data mix na ho. Firebase key mein . $ # [ ] / nahi chal sakte,
+    is liye wo characters space se badal diye jate hain.
+    """
+    name = str(display_name or username or "Unknown")
+    name = re.sub(r"[.$#\[\]/\x00-\x1f\x7f]", " ", name)
+    name = re.sub(r"\s+", " ", name).strip()[:60].strip() or "Unknown"
+    return f"{name} ({uid})"
+
+
+async def _firebase_dm_archive(uid: int, user_text: str, answer: str,
+                               display_name: str = "", username: str = ""):
     """Append one DM exchange to the owner-only remote archive.
 
+    Har user ka data bilkul alag: path
+    dm_history/<display name> (<uid>) hai, taake Firebase mein har
+    user apne display name se dikhe aur ek jaisay naam walay users
+    ka data bhi mix na ho. Har entry mein display_name + username +
+    uid + readable date/time fields bhi hain.
     Append-only (POST/push): entries are never overwritten or deleted here,
     so !forgetme clears the bot/local history but not this archive.
     Server chat is never sent. Failures are silent to users.
     """
     if not FIREBASE_DATABASE_URL:
         return
-    url = f"{FIREBASE_DATABASE_URL}/dm_history/{uid}.json"
+    key = urllib.parse.quote(
+        _firebase_user_key(uid, display_name, username), safe="")
+    url = f"{FIREBASE_DATABASE_URL}/dm_history/{key}.json"
     if FIREBASE_ID_TOKEN:
         url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
-    payload = {"user": user_text, "assistant": answer, "ts": int(time.time())}
+    now = _archive_now()
+    payload = {
+        "uid": str(uid),
+        "display_name": str(display_name or username or "")[:100],
+        "username": str(username or "")[:100],
+        "user": user_text,
+        "assistant": answer,
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M:%S"),
+        "datetime": now.strftime("%Y-%m-%d %H:%M:%S") + " Asia/Riyadh",
+        "ts": int(now.timestamp()),
+    }
     try:
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -392,7 +494,7 @@ async def _firebase_dm_archive(uid: int, user_text: str, answer: str):
 
 
 def _ai_add(scope: str, uid: int, user_text: str, answer: str,
-            is_dm: bool = False):
+            is_dm: bool = False, display_name: str = "", username: str = ""):
     h = _ai_history(scope, is_dm)
     h += [{"role": "user", "content": user_text}, {"role": "assistant", "content": answer}]
     if is_dm:
@@ -403,7 +505,7 @@ def _ai_add(scope: str, uid: int, user_text: str, answer: str,
         if FIREBASE_DATABASE_URL:
             try:
                 asyncio.get_running_loop().create_task(
-                    _firebase_dm_archive(uid, user_text, answer))
+                    _firebase_dm_archive(uid, user_text, answer, display_name, username))
             except RuntimeError:
                 pass  # no running loop (tests): local save already done
     else:
@@ -679,6 +781,34 @@ def _bot_name_variants(message: discord.Message) -> set[str]:
     return {" ".join(v) for v in _bot_name_variant_tuples(message)}
 
 
+def _strip_name_separator(remainder: str) -> str:
+    """Naam ke baad ke separator (space/comma/emoji) hatao.
+
+    Lekin "!command" ka "!" kabhi na hatao: "Enigma !play song" ka rest
+    "!play song" hi milega taake command chale, AI chat nahi (Umair,
+    2026-12-17). Naam se chipka "!" ("Enigma!play") sirf tab command hai
+    jab us ke baad asal command ho; "Enigma! hello" / "Enigma!hello"
+    mein "!" sirf punctuation hai, rest "hello" milega.
+    """
+    i = 0
+    while i < len(remainder):
+        ch = remainder[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if PREFIX and remainder.startswith(PREFIX, i):
+            m = re.match(r"[A-Za-z][\w-]*", remainder[i + len(PREFIX):])
+            if m and (i > 0 or m.group(0).lower() in bot.all_commands):
+                return remainder[i:].strip()
+            i += len(PREFIX)          # punctuation wala "!", hata do
+            continue
+        if not ch.isalnum():          # comma/emoji/symbol/underscore
+            i += 1
+            continue
+        break
+    return remainder[i:].strip()
+
+
 def _display_name_rest(message: discord.Message):
     """Display name + message ho to baqi message, warna None.
 
@@ -730,8 +860,9 @@ def _display_name_rest(message: discord.Message):
             best = (score, orig_end, variant)
     if best is not None:
         _score, orig_end, variant = best
-        rest = re.sub(r"^[\s\W_]+", "", content[orig_end:])
-        if len(variant) == 1 and variant[0] in _NAME_COMMON_WORDS and rest:
+        rest = _strip_name_separator(content[orig_end:])
+        if (len(variant) == 1 and variant[0] in _NAME_COMMON_WORDS and rest
+                and not rest.startswith(PREFIX)):
             between = content[orig_end:len(content) - len(rest)]
             if not re.search(r"[^\s]", between):
                 return None
@@ -747,18 +878,116 @@ def _display_name_rest(message: discord.Message):
             continue
         needle = raw_tokens[0] if cjk else raw.strip()
         if needle and stripped.casefold().startswith(needle.casefold()):
-            rest = re.sub(r"^[\s\W_]+", "", stripped[len(needle):])
-            return rest.strip()
+            return _strip_name_separator(stripped[len(needle):])
     return None
+
+
+def _bare_command_text(rest: str, *, allow_list_commands: bool = True):
+    """Bina "!" ke asal command ko "!command" banao, warna None.
+
+    Sirf mention/display-name ke baad istemal hota hai. "@Bot play song",
+    "@Bot skip", "Enigma help", "Enigma tone list" waghera sab command
+    chalegi, AI chat reply nahi hoga (Umair, 2026-12-18). Aam jumlay
+    command nahi bante: "Enigma help me" / "Enigma clear me" AI chat hi
+    rahegi, kyunke no-argument commands sirf akeli aur moderation
+    commands sirf sahi argument ke sath pehchani jati hain.
+    """
+    m = re.match(r"([A-Za-z][\w-]*)(?:\s*[:,-])?[.!?]*"
+                 r"(?:\s+(\S.*))?$", (rest or "").strip(), re.I | re.S)
+    if not m:
+        return None
+    name = m.group(1).lower()
+    args = (m.group(2) or "").strip()
+
+    # List/status sirf @mention se hai, display name se nahi. Mention par
+    # bhi "@Bot list 41 Asif" purani player-status form hai, use command
+    # mein badal kar tor-na nahi hai; "@Bot list 41" full-list command hai.
+    if name in ("count", "list", "gino", "status"):
+        if not allow_list_commands:
+            return None
+        if name == "list" and re.match(
+                r"(?:#?\d+|\d+\s*M\s+#?\d+)\s+\S", args, re.I):
+            return None
+    elif name == "spamword":
+        if args and not re.match(r"(?:add|remove|list)(?:\s+\S.*)?$",
+                                 args, re.I | re.S):
+            return None
+    elif name in ("clear", "slowmode", "unban"):
+        if args and not re.fullmatch(r"\d+", args):
+            return None
+    elif name in ("kick", "ban", "mute", "unmute"):
+        if args and not re.match(r"(?:<@!?\d+>|\d+)(?:\s+\S.*)?$",
+                                 args, re.S):
+            return None
+    elif name in ("skip", "pause", "resume", "stop", "queue", "leave",
+                  "ping", "help", "forgetme", "aiforget", "lock",
+                  "unlock"):
+        if args:
+            return None
+    elif name not in ("play", "ask", "ai", "chat", "tone"):
+        return None
+    return f"{PREFIX}{name}" + (f" {args}" if args else "")
+
+
+def _bare_play_command_text(rest: str):
+    """Purana naam: sirf bare play command, warna None."""
+    command = _bare_command_text(rest, allow_list_commands=False)
+    return command if command and command.startswith(f"{PREFIX}play") else None
+
+
+def _prefixed_command_text(message: discord.Message):
+    """Mention/display-name command ho to command text, warna None.
+
+    "@Bot !play song", "Enigma !play song", "@Bot play song/link",
+    "Enigma play song/link", "@Bot skip/help/tone list" waghera sab par
+    asal command chalegi; list-status ya AI chat reply nahi hoga
+    (Umair, 2026-12-17/18). Command na ho to bina "!" wali mention/naam
+    pehle jaisi hai: staff list/status, warna AI chat. Plain "!play"
+    yahan None hai, wo process_commands se pehle ki tarah chalta hai.
+    """
+    content = (message.content or "").strip()
+    if not content or content.startswith(PREFIX):
+        return None
+    if bot.user:
+        m = re.match(rf"^<@!?{bot.user.id}>[\s,;:]*"
+                     rf"({re.escape(PREFIX)}[A-Za-z].*)$", content, re.S)
+        if m:
+            return m.group(1).strip()
+        m = re.match(rf"^<@!?{bot.user.id}>[\s,;:]*(.*)$", content, re.S)
+        if m:
+            bare_command = _bare_command_text(m.group(1))
+            if bare_command:
+                return bare_command
+    rest = _display_name_rest(message)
+    if rest and re.match(rf"{re.escape(PREFIX)}[A-Za-z]", rest):
+        return rest
+    if rest:
+        # Display name se har command chalegi, lekin list/status wali
+        # purani rule barkarar hai: wo sirf @mention se hai.
+        return _bare_command_text(rest, allow_list_commands=False)
+    return None
+
+async def _process_prefixed_command(message: discord.Message, command_text: str):
+    """Mention/naam hata kar command chalao, asal content wapas rakh do."""
+    original = message.content
+    message.content = command_text
+    try:
+        await bot.process_commands(message)
+    finally:
+        message.content = original
 
 
 def _is_list_like(rest: str, message: discord.Message) -> bool:
     """Non-staff ki wo mention jo list/status wali hai: pehle ki tarah chup rehna hai."""
+    if re.match(rf"{re.escape(PREFIX)}[A-Za-z]", rest or ""):
+        return False  # "@Bot !play ..." command hai, list/status kabhi nahi
     if not rest:
         return bool(message.reference)          # reply par khali ping = list count request
-    first = rest.split(None, 1)[0].lower()
+    first = rest.split(None, 1)[0].lower().strip(":,-.!?")
     if first in ("count", "list", "gino", "gin", "status", "player"):
         return True
+    if _bare_command_text(rest or "", allow_list_commands=False):
+        return False  # "@Bot play/skip/help ..." command hai, list/AI nahi
     if rest.count("\n") >= 1 and parse_slot_list(rest) is not None:
         return True
     if re.match(r"\d+\s*M\b", rest, re.I) or rest.count("\n") >= 2:
@@ -779,17 +1008,22 @@ async def _ai_send(message: discord.Message, text: str):
 
 async def ai_reply(message: discord.Message, user_text: str):
     if not OPENAI_API_KEY:
+        try:
+            await message.reply("⚠️ AI chat is not set up yet. Please try again later.",
+                                allowed_mentions=NO_PING, mention_author=False)
+        except discord.HTTPException:
+            pass
         return
     uid = message.author.id
     user_text = user_text.strip()
     if not user_text:
-        await _ai_send(message, "Haan ji! 😄 Bol do, kya scene hai?")
+        await _ai_send(message, "Hello! 😄 How can I help you?")
         return
     scope = _ai_scope(message)
     now = time.time()
     if now - _ai_last.get(scope, 0.0) < AI_COOLDOWN:
         try:
-            await message.reply("Aray wah, itni speed? 😄 Ek second ruko!",
+            await message.reply("⚠️ Please wait a second before sending another AI message.",
                                 allowed_mentions=NO_PING, mention_author=False, delete_after=4)
         except discord.HTTPException:
             pass
@@ -801,14 +1035,16 @@ async def ai_reply(message: discord.Message, user_text: str):
             async with message.channel.typing():
                 answer = await ask_openai(_ai_history(scope, is_dm), user_text[:4000],
                                           tone_system_prompt(message))
-            _ai_add(scope, uid, user_text[:4000], answer, is_dm)
+            _ai_add(scope, uid, user_text[:4000], answer, is_dm,
+                    str(getattr(message.author, "display_name", "") or ""),
+                    str(getattr(message.author, "name", "") or ""))
             for chunk in _chunks(answer):
                 await _ai_send(message, chunk)
         except Exception as e:  # noqa: BLE001
             print(f"AI reply error for {uid}: {type(e).__name__}: {e}", flush=True)
             if isinstance(e, OpenAIKeyExpiredError):
-                warning = ("⚠️ Warning: The OpenAI API key has expired. "
-                           "AI chat is unavailable until a new key is set.")
+                warning = ("⚠️ Warning: AI chat is unavailable right now. "
+                           "Please try again later.")
             else:
                 warning = "Oops 😅 AI is busy or unavailable right now. Please try again later."
             try:
@@ -841,13 +1077,17 @@ def _is_staff_role_name(name: str) -> bool:
 
 
 def is_staff(member) -> bool:
-    """Staff = server owner, administrators, or Admin/CEO/Owner/Mic/Host roles
-    (Umair, 2026-12-15)."""
+    """Staff = server owner, administrators, Manage Server / moderator
+    permission holders, or Admin/CEO/Owner/Mic/Host roles
+    (Umair, 2026-12-15; Manage Server added 2026-12-17 so a member who
+    can manage the server is not silently ignored by list commands)."""
     if not isinstance(member, discord.Member):
         return False
     if member.guild and member.id == member.guild.owner_id:
         return True
-    if member.guild_permissions.administrator:
+    perms = member.guild_permissions
+    if (perms.administrator or perms.manage_guild or perms.moderate_members
+            or perms.kick_members or perms.ban_members):
         return True
     return any(_is_staff_role_name(role.name) for role in member.roles)
 
@@ -904,6 +1144,39 @@ def find_spam_word(guild_id: int, content: str):
         _SPAM_RE_CACHE[guild_id] = cached
     m = cached[1].search(content.lower())
     return m.group(1) if m else None
+
+
+def _spam_warning_embed(member, description: str) -> discord.Embed:
+    """Musico-style spam warning: user ka naam/avatar upar, warning neeche.
+
+    Spam word kabhi repeat nahi hota. Delete rule pehle jaisa hi hai:
+    spam message foran delete, warning 2 seconds baad auto-delete.
+    """
+    name = str(getattr(member, "display_name", None)
+               or getattr(member, "name", None) or member)[:256]
+    embed = discord.Embed(
+        description=str(description)[:4096],
+        color=discord.Color.from_rgb(139, 92, 246),
+    )
+    avatar = getattr(member, "display_avatar", None) or getattr(member, "avatar", None)
+    icon_url = str(getattr(avatar, "url", "") or "")
+    if icon_url:
+        embed.set_author(name=name, icon_url=icon_url)
+    else:
+        embed.set_author(name=name)
+    return embed
+
+
+async def _send_spam_warning(message, description: str) -> None:
+    # Fast: delete_after Discord ko hi schedule kar deta hai, alag task nahi.
+    try:
+        await message.channel.send(
+            embed=_spam_warning_embed(message.author, description),
+            delete_after=2,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.HTTPException:
+        pass
 
 
 @bot.event
@@ -985,27 +1258,42 @@ async def on_message(message: discord.Message):
                     except discord.HTTPException:
                         continue
                 if time.time() - _dm_allowed_users.get(message.author.id, 0) > 3600:
+                    try:
+                        await message.reply(
+                            "🚫 Only members of a server where I am present can DM me.",
+                            allowed_mentions=NO_PING, mention_author=False)
+                    except discord.HTTPException:
+                        pass
                     return
+        command_text = _prefixed_command_text(message)
         if message.content.strip().startswith(PREFIX):
             await bot.process_commands(message)   # !ask / !tone / !forgetme DM mein bhi
-        elif AI_ALLOW_DM and message.content.strip():
-            await ai_reply(message, message.content)
+        elif command_text:
+            # DM mein bhi "@Bot !help" / "Enigma !help" command hai, AI nahi.
+            await _process_prefixed_command(message, command_text)
+        elif message.content.strip():
+            if AI_ALLOW_DM:
+                await ai_reply(message, message.content)
+            else:
+                try:
+                    await message.reply(
+                        f"⚠️ AI chat is disabled in DM. Use `{PREFIX}ask <message>` in a server.",
+                        allowed_mentions=NO_PING, mention_author=False)
+                except discord.HTTPException:
+                    pass
         return
     member = message.author
+    # "@Bot !play ..." / "Enigma !play ..." command hai, AI chat nahi.
+    command_text = _prefixed_command_text(message)
     # Saved spam words apply to everyone, including mods and the owner.
     spam_word = find_spam_word(message.guild.id, message.content)
     if spam_word and not re.match(rf"{re.escape(PREFIX)}spamword(\s|$)",
-                                  message.content.strip().lower()):
+                                  (command_text or message.content.strip()).lower()):
         try:
             await message.delete()
         except discord.HTTPException:
             pass
-        try:
-            warn = await message.channel.send(
-                f"⚠️ {member.mention}, no spamming.")
-            asyncio.create_task(warn.delete(delay=2))
-        except discord.HTTPException:
-            pass
+        await _send_spam_warning(message, "⚠️ No spamming.")
         return
     # Staff/hosts repeat call links and @everyone announcements on purpose:
     # anti-spam (fast/repeat/invite) never deletes staff messages.
@@ -1035,12 +1323,8 @@ async def on_message(message: discord.Message):
                 await message.delete()
             except discord.HTTPException:
                 pass
-            try:
-                warn = await message.channel.send(
-                    f"⚠️ {member.mention}, stop spamming ({reason}).")
-                asyncio.create_task(warn.delete(delay=2))
-            except discord.HTTPException:
-                pass
+            await _send_spam_warning(
+                message, f"⚠️ Stop spamming ({reason}).")
             if len(times) > SPAM_LIMIT + 3:  # heavy spam -> 1 minute timeout
                 try:
                     await member.timeout(discord.utils.utcnow() + timedelta(minutes=1),
@@ -1048,6 +1332,11 @@ async def on_message(message: discord.Message):
                 except discord.HTTPException:
                     pass
             return
+    if command_text:
+        # "!" sign laga hai to command chalegi, AI reply nahi hoga —
+        # staff ho ya na ho, mention ho ya display name.
+        await _process_prefixed_command(message, command_text)
+        return
     # ---- AI chat triggers (staff list logic neeche pehle jaisi hai) ----
     if OPENAI_API_KEY and message.content.strip() and not message.content.startswith(PREFIX):
         ref_id = message.reference.message_id if message.reference else None
@@ -1073,9 +1362,38 @@ async def on_message(message: discord.Message):
     mention = re.match(rf"^<@!?{bot.user.id}>\s*(.*)$", message.content.strip(), re.S) if bot.user else None
     # List sirf @mention se hai; display-name wala list trigger remove kar diya.
     if mention and not is_staff(member):
-        return  # mention options are staff-only (Umair, 2026-12-15); no reply
+        # Har list/status wali mention par wajah batao, warna user ko
+        # lagta hai bot work hi nahi kar raha (Umair, 2026-12-17).
+        _rest = mention.group(1).strip()
+        if re.match(rf"{re.escape(PREFIX)}[A-Za-z]", _rest):
+            await _process_prefixed_command(message, _rest)
+            return
+        _first = _rest.split(None, 1)[0].lower() if _rest else ""
+        if _is_list_like(_rest, message) or _first in ("count", "list", "gino", "gin", "status", "player"):
+            print(f"List command ignored: non-staff user {member.id} "
+                  f"in guild {message.guild.id}", flush=True)
+            _warn = "🚫 Only server staff can use list commands."
+        elif not OPENAI_API_KEY:
+            _warn = "⚠️ AI chat is not set up yet. Please try again later."
+        else:
+            _warn = None
+        if _warn:
+            try:
+                await message.channel.send(_warn)
+            except discord.HTTPException:
+                pass
+        return  # mention options are staff-only (Umair, 2026-12-15)
     if mention:
         rest = mention.group(1).strip()
+        if re.match(rf"{re.escape(PREFIX)}[A-Za-z]", rest):
+            # Safety net (Umair, 2026-12-18 screenshot): "@Robo !play ..."
+            # par bot ne "!play ... is not in List # 42" bola tha. "!" wali
+            # mention hamesha command hai, player-status kabhi nahi.
+            await _process_prefixed_command(message, rest)
+            return
+        if not rest and not message.reference:
+            await ai_reply(message, "")
+            return
         first = rest.split(None, 1)[0].lower() if rest else ""
         if message.reference and rest and "\n" not in rest and first not in ("count", "gino", "gin") and (
                 first in ("status", "player")
@@ -1152,6 +1470,9 @@ async def on_message(message: discord.Message):
 @commands.has_permissions(kick_members=True)
 @commands.guild_only()
 async def kick(ctx, member: discord.Member, *, reason: str = "No reason given"):
+    if member.id == ctx.author.id or member.id == ctx.guild.owner_id or member.id == bot.user.id:
+        await ctx.send("⚠️ You cannot kick that member.")
+        return
     await member.kick(reason=reason)
     await ctx.send(f"👢 Kicked **{member}** — {reason}")
 
@@ -1160,6 +1481,9 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason given"):
 @commands.has_permissions(ban_members=True)
 @commands.guild_only()
 async def ban(ctx, member: discord.Member, *, reason: str = "No reason given"):
+    if member.id == ctx.author.id or member.id == ctx.guild.owner_id or member.id == bot.user.id:
+        await ctx.send("⚠️ You cannot ban that member.")
+        return
     await member.ban(reason=reason)
     await ctx.send(f"🔨 Banned **{member}** — {reason}")
 
@@ -1184,7 +1508,12 @@ async def unban(ctx, user_id: str):
 @commands.has_permissions(moderate_members=True)
 @commands.guild_only()
 async def mute(ctx, member: discord.Member, minutes: int = 10, *, reason: str = "No reason given"):
-    minutes = max(1, min(minutes, 40320))
+    if member.id == ctx.author.id or member.id == ctx.guild.owner_id or member.id == bot.user.id:
+        await ctx.send("⚠️ You cannot mute that member.")
+        return
+    if not 1 <= minutes <= 40320:
+        await ctx.send(f"⚠️ Usage: `{PREFIX}mute <user> <minutes>` — minutes must be between 1 and 40320.")
+        return
     await member.timeout(discord.utils.utcnow() + timedelta(minutes=minutes), reason=reason)
     await ctx.send(f"🔇 **{member}** muted for {minutes} minutes — {reason}")
 
@@ -1193,6 +1522,9 @@ async def mute(ctx, member: discord.Member, minutes: int = 10, *, reason: str = 
 @commands.has_permissions(moderate_members=True)
 @commands.guild_only()
 async def unmute(ctx, member: discord.Member):
+    if member.id == bot.user.id:
+        await ctx.send("⚠️ You cannot unmute me with this command.")
+        return
     await member.timeout(None)
     await ctx.send(f"🔊 **{member}** unmuted")
 
@@ -1201,7 +1533,10 @@ async def unmute(ctx, member: discord.Member):
 @commands.has_permissions(manage_messages=True)
 @commands.guild_only()
 async def clear(ctx, amount: int = 10):
-    deleted = await ctx.channel.purge(limit=max(1, min(amount, 100)) + 1)
+    if not 1 <= amount <= 100:
+        await ctx.send(f"⚠️ Usage: `{PREFIX}clear <number>` — number must be between 1 and 100.")
+        return
+    deleted = await ctx.channel.purge(limit=amount + 1)
     msg = await ctx.send(f"🧹 Deleted {max(0, len(deleted) - 1)} messages.")
     await msg.delete(delay=4)
 
@@ -1210,7 +1545,9 @@ async def clear(ctx, amount: int = 10):
 @commands.has_permissions(manage_channels=True)
 @commands.guild_only()
 async def slowmode(ctx, seconds: int = 0):
-    seconds = max(0, min(seconds, 21600))
+    if not 0 <= seconds <= 21600:
+        await ctx.send(f"⚠️ Usage: `{PREFIX}slowmode <seconds>` — seconds must be between 0 and 21600.")
+        return
     await ctx.channel.edit(slowmode_delay=seconds)
     await ctx.send(f"🐌 Slowmode set to {seconds}s")
 
@@ -1234,6 +1571,10 @@ async def unlock(ctx):
 @bot.group(help="Manage saved spam words", invoke_without_command=True)
 @commands.guild_only()
 async def spamword(ctx):
+    if ctx.subcommand_passed:
+        await ctx.send(f"⚠️ Usage: `{PREFIX}spamword add <word>` / "
+                       f"`{PREFIX}spamword remove <word>` / `{PREFIX}spamword list`")
+        return
     await spamword_list.callback(ctx)
 
 
@@ -1301,6 +1642,19 @@ _voice_leaving: set[int] = set()           # auto/manual leave chal raha hai
 _music_loop = None                         # _after thread se play_next schedule karne ke liye
 MAX_QUEUE = 50
 MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
+# Free host (0.25 CPU) voice stability: 64k channel par bhi default 48kbps
+# opus (kam CPU + kam UDP, music quality phir bhi achi), ffmpeg ek thread
+# + low compression complexity, aur packets ka bara buffer taake ffmpeg /
+# event-loop ki chhoti rukawat awaz break na kare.
+MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 48)))
+MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 300)))  # 300x20ms = 6s
+MUSIC_PREBUFFER_PACKETS = max(0, min(MUSIC_BUFFER_PACKETS,
+                                     _env_int("MUSIC_PREBUFFER_PACKETS", 75)))  # 1.5s
+_music_starting: set[int] = set()          # guilds jahan song prebuffer ho raha hai
+_music_start_tasks: dict[int, asyncio.Task] = {}
+# Music fetch/download ek waqt mein ek hi: yt-dlp + download + probe ki CPU
+# burst chalti voice ko starve na kare (2-3 servers par bhi queue chalegi).
+_music_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="music-io")
 # Crash/restart par reh gayi purani temp audio files saaf karo (6 ghante se purani).
 try:
     for _name in os.listdir(tempfile.gettempdir()):
@@ -1310,11 +1664,17 @@ try:
                 os.remove(_path)
 except OSError:
     pass
-YTDL_OPTS = {"format": "bestaudio/best", "noplaylist": True, "quiet": True,
-             "default_search": "ytsearch1", "source_address": "0.0.0.0",
-             "retries": 3, "fragment_retries": 3, "socket_timeout": 20}
-FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-               "options": "-vn"}
+YTDL_OPTS = {"format": "bestaudio[abr<=96]/bestaudio/best", "noplaylist": True,
+             "quiet": True, "default_search": "ytsearch1",
+             "source_address": "0.0.0.0", "retries": 3,
+             "fragment_retries": 3, "socket_timeout": 20}
+# -threads 1: ffmpeg free host ki sari CPU na le. -compression_level 3:
+# libopus complexity default 10 se kam (benchmark mein ~40% kam CPU),
+# quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
+FFMPEG_OPTS = {"before_options": "-threads 1 -reconnect 1 -reconnect_streamed 1 "
+                                "-reconnect_delay_max 5",
+               "options": "-vn -sn -dn -threads 1 -compression_level 3 "
+                          "-application audio -vbr constrained"}
 
 
 JIOSAAVN_API = "https://jiosaavn-api-privatecvc2.vercel.app/search/songs"
@@ -1374,8 +1734,9 @@ def _fetch_jiosaavn(query: str) -> dict:
     urls = [d for d in raw_urls if isinstance(d, dict) and d.get("link")]
     if not urls:
         raise RuntimeError("no JioSaavn download url")
-    # 160kbps is plenty for Discord voice and starts faster than 320kbps.
-    pick = next((d for d in urls if d.get("quality") == "160kbps"), urls[-1])
+    # 96kbps Discord 48kbps opus ke liye kaafi hai; download/decode CPU kam.
+    pick = next((d for d in urls if d.get("quality") == "96kbps"),
+                next((d for d in urls if d.get("quality") == "160kbps"), urls[-1]))
     title = best.get("name", query)
     artist = best.get("primaryArtists", "")
     if isinstance(artist, list):
@@ -1530,23 +1891,26 @@ def _fetch_youtube_exact(query: str) -> dict:
         return track
     raise RuntimeError(f"no playable YouTube results: {last_err}")
 
+def _fetch_with_ytdlp(target: str):
+    with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
 async def fetch_track(query: str) -> dict:
     loop = asyncio.get_running_loop()
     if query.startswith(("http://", "https://")):
-        with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-            info = await loop.run_in_executor(None, lambda: ydl.extract_info(query, download=False))
+        info = await loop.run_in_executor(_music_executor, _fetch_with_ytdlp, query)
     else:
         try:  # YouTube exact search first: exact title/artist ranking
-            return await loop.run_in_executor(None, lambda: _fetch_youtube_exact(query))
+            return await loop.run_in_executor(_music_executor, _fetch_youtube_exact, query)
         except Exception as yt_err:  # noqa: BLE001
             print(f"YouTube exact fetch failed ({yt_err}); trying JioSaavn", flush=True)
         try:
-            return await loop.run_in_executor(None, lambda: _fetch_jiosaavn(query))
+            return await loop.run_in_executor(_music_executor, _fetch_jiosaavn, query)
         except Exception as js_err:  # noqa: BLE001
             print(f"JioSaavn fetch failed ({js_err}); trying SoundCloud", flush=True)
-        with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-            info = await loop.run_in_executor(
-                None, lambda: ydl.extract_info(f"scsearch1:{query}", download=False))
+        info = await loop.run_in_executor(
+            _music_executor, _fetch_with_ytdlp, f"scsearch1:{query}")
     if not info:
         raise RuntimeError("no track info")
     if "entries" in info:
@@ -1739,12 +2103,133 @@ def _schedule_play_next(guild) -> None:
         play_next(guild)
 
 
+class BufferedOpusSource(discord.AudioSource):
+    """FFmpegOpusAudio ke aage packet buffer (default 6 seconds).
+
+    Bina buffer ke discord.py ka player thread har 20ms ffmpeg pipe se
+    packet parhta hai; ffmpeg/CPU ki zara si dair par packet late hota hai
+    aur player catch-up burst bhejta hai, jis se awaz stuck/break hoti hai.
+    Reader thread pehle se packets bhar kar rakhta hai, player ko packet
+    hamesha foran milta hai. Prebuffer ke baad hi play shuru hota hai.
+    """
+
+    def __init__(self, source, max_packets: int = MUSIC_BUFFER_PACKETS,
+                 prebuffer_packets: int = MUSIC_PREBUFFER_PACKETS):
+        self._source = source
+        self._prebuffer = max(0, min(prebuffer_packets, max_packets))
+        self._queue: _queue.Queue = _queue.Queue(maxsize=max_packets)
+        self._stopped = threading.Event()
+        self._eof = threading.Event()
+        self._ready = threading.Event()
+        self._error = None
+        self.underruns = 0
+        self.max_read_wait_ms = 0.0
+        if self._prebuffer == 0:
+            self._ready.set()
+        self._thread = threading.Thread(target=self._reader, daemon=True,
+                                        name="music-buffer")
+        self._thread.start()
+
+    def _reader(self):
+        try:
+            while not self._stopped.is_set():
+                data = self._source.read()
+                if not data:
+                    break
+                while not self._stopped.is_set():
+                    try:
+                        self._queue.put(data, timeout=0.5)
+                        break
+                    except _queue.Full:
+                        continue
+                if self._queue.qsize() >= self._prebuffer:
+                    self._ready.set()
+        except BaseException as e:  # noqa: BLE001 - player thread ko batao
+            self._error = e
+        finally:
+            self._eof.set()
+            self._ready.set()
+
+    def wait_ready(self, timeout: float = 8.0) -> int:
+        """Prebuffer bharne ka wait (executor thread par chalao, loop par nahi)."""
+        self._ready.wait(timeout)
+        return self._queue.qsize()
+
+    @property
+    def buffered_packets(self) -> int:
+        return self._queue.qsize()
+
+    @property
+    def error(self):
+        return self._error
+
+    @property
+    def finished(self) -> bool:
+        return self._eof.is_set()
+
+    def read(self) -> bytes:
+        started = time.monotonic()
+        while True:
+            try:
+                data = self._queue.get(timeout=0.5)
+                waited_ms = (time.monotonic() - started) * 1000
+                if waited_ms > 40:  # 2 packet se zyada dair = underrun
+                    self.underruns += 1
+                    self.max_read_wait_ms = max(self.max_read_wait_ms, waited_ms)
+                return data
+            except _queue.Empty:
+                if self._stopped.is_set():
+                    return b""
+                if self._eof.is_set() and self._queue.empty():
+                    if self._error is not None:
+                        raise self._error
+                    return b""
+
+    def is_opus(self) -> bool:
+        return True
+
+    def cleanup(self):
+        self._stopped.set()
+        try:
+            self._source.cleanup()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2)
+
+
 def play_next(guild: discord.Guild):
+    """Queue se agla song chalao. Prebuffer wait event loop par nahi hota,
+    is liye asal kaam async task mein hai; ye sirf schedule karta hai."""
     global _music_loop
     try:
-        _music_loop = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
-        pass
+        loop = _music_loop if _music_loop is not None and _music_loop.is_running() else None
+        if loop is None:
+            return
+        loop.call_soon_threadsafe(play_next, guild)
+        return
+    _music_loop = loop
+    if guild.id in _music_starting:
+        return  # ek song pehle se prebuffer ho raha hai
+    _music_starting.add(guild.id)
+    task = loop.create_task(_play_next_async(guild))
+    _music_start_tasks[guild.id] = task
+
+    def _done(t, gid=guild.id):
+        _music_starting.discard(gid)
+        if _music_start_tasks.get(gid) is t:
+            _music_start_tasks.pop(gid, None)
+        if not t.cancelled() and t.exception() is not None:
+            print(f"play_next failed: {type(t.exception()).__name__}: "
+                  f"{t.exception()}", flush=True)
+
+    task.add_done_callback(_done)
+
+
+async def _play_next_async(guild: discord.Guild):
+    loop = asyncio.get_running_loop()
     while True:  # iterative: lambi failing queue recursion se crash nahi hogi
         vc = guild.voice_client
         if guild.id in _voice_leaving:
@@ -1769,7 +2254,8 @@ def play_next(guild: discord.Guild):
             _chan_kbps = int(getattr(vc.channel, "bitrate", 64000) or 64000) // 1000
         except (TypeError, ValueError):
             _chan_kbps = 64
-        opus_kbps = max(32, min(128, _chan_kbps))
+        # Channel cap ke sath apna low cap bhi: default 48kbps.
+        opus_kbps = max(32, min(_chan_kbps, MUSIC_OPUS_KBPS))
         _conn = getattr(vc, "_connection", None)
         _dave = getattr(_conn, "dave_session", None)
         _me_voice = getattr(getattr(guild, "me", None), "voice", None)
@@ -1789,15 +2275,32 @@ def play_next(guild: discord.Guild):
         local_path = track.get("local_path")
         use_local = bool(local_path and os.path.exists(local_path))
         source = None
-        try:
+
+        def _make_source():
             if use_local:
-                source = discord.FFmpegOpusAudio(local_path, executable=ffmpeg_exe,
-                                                 bitrate=opus_kbps, options="-vn")
+                raw = discord.FFmpegOpusAudio(
+                    local_path, executable=ffmpeg_exe, bitrate=opus_kbps,
+                    before_options="-threads 1", options=FFMPEG_OPTS["options"])
             else:
-                source = discord.FFmpegOpusAudio(
+                raw = discord.FFmpegOpusAudio(
                     track["url"], executable=ffmpeg_exe, bitrate=opus_kbps,
                     before_options=_stream_before_options(track),
                     options=FFMPEG_OPTS["options"])
+            buffered = BufferedOpusSource(raw)
+            # Prebuffer (1.5s packets) bhar kar hi play shuru karo taake
+            # ffmpeg startup ki dair par player catch-up burst na bheje.
+            buffered.wait_ready(timeout=8)
+            return buffered
+
+        try:
+            # Source banana + prebuffer wait executor par: loop free rehta hai.
+            source = await loop.run_in_executor(_music_executor, _make_source)
+            if source.buffered_packets == 0:
+                err = source.error
+                source.cleanup()
+                raise RuntimeError(
+                    f"no audio packets buffered ({type(err).__name__}: {err})"
+                    if err else "no audio packets buffered (ffmpeg/stream stall)")
         except Exception as e:  # noqa: BLE001
             print(f"Audio source failed for {track.get('title')!r}: "
                   f"{type(e).__name__}: {e}", flush=True)
@@ -1814,14 +2317,38 @@ def play_next(guild: discord.Guild):
                 now_playing.pop(guild.id, None)
             continue
 
+        # Prebuffer ke dauran skip/stop/leave/disconnect ho sakta hai.
+        vc = guild.voice_client
+        if (track.get("_intentional_stop") or guild.id in _voice_leaving
+                or now_playing.get(guild.id) is not track
+                or not vc or not vc.is_connected()):
+            source.cleanup()
+            _delete_track_file(track)
+            if now_playing.get(guild.id) is track:
+                now_playing.pop(guild.id, None)
+            if guild.id in _voice_leaving or not vc or not vc.is_connected():
+                _clear_queue_files(guild.id)
+                return
+            continue  # skip hua tha: agla track
+        if vc.is_playing() or vc.is_paused():
+            source.cleanup()
+            queues[guild.id].appendleft(track)
+            if now_playing.get(guild.id) is track:
+                now_playing.pop(guild.id, None)
+            return
+
         started = time.monotonic()
 
-        def _after(err, _track=track, _started=started, _local=use_local):
+        def _after(err, _track=track, _started=started, _local=use_local,
+                   _source=source):
             if err:
                 print(f"Voice playback error: {err!r}", flush=True)
             elapsed = time.monotonic() - _started
             print(f"Voice finished {_track.get('title')!r} "
-                  f"elapsed={elapsed:.1f}s err={err!r}", flush=True)
+                  f"elapsed={elapsed:.1f}s err={err!r} "
+                  f"underruns={getattr(_source, 'underruns', None)} "
+                  f"max_read_wait_ms={getattr(_source, 'max_read_wait_ms', 0):.0f}",
+                  flush=True)
             try:
                 duration = float(_track.get("duration") or 0)
             except (TypeError, ValueError):
@@ -1845,7 +2372,8 @@ def play_next(guild: discord.Guild):
 
         try:
             vc.play(source, after=_after)
-            print(_diag, flush=True)  # sirf asal play par, failing queue spam nahi
+            print(_diag + f" buffered_packets={source.buffered_packets} "
+                  f"buffer_max={MUSIC_BUFFER_PACKETS}", flush=True)
             return
         except Exception as e:  # noqa: BLE001 - queue must not stall silently
             print(f"Voice play failed for {track.get('title')!r}: "
@@ -1875,19 +2403,117 @@ def play_next(guild: discord.Guild):
 voice_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
+
+def _channel_mention(channel) -> str:
+    mention = getattr(channel, "mention", None)
+    if isinstance(mention, str) and mention:
+        return mention
+    return f"<#{channel.id}>"
+
+
+def _suggested_voice_channel(ctx):
+    """Bot voice mein na ho to user ko kis channel mein aana hai (mention ke liye).
+
+    Music naam wala channel pehle, warna pehla non-AFK voice channel jahan
+    user connect kar sakta hai."""
+    guild = ctx.guild
+    channels = list(getattr(guild, "voice_channels", None) or [])
+    afk_id = getattr(getattr(guild, "afk_channel", None), "id", None)
+    usable = []
+    for ch in channels:
+        if afk_id is not None and getattr(ch, "id", None) == afk_id:
+            continue
+        try:
+            perms = ch.permissions_for(ctx.author)
+            if perms is not None and not perms.connect:
+                continue
+        except Exception:  # noqa: BLE001 - permission check fail ho to channel rakho
+            pass
+        usable.append(ch)
+    for ch in usable:
+        if "music" in str(getattr(ch, "name", "")).lower():
+            return ch
+    return usable[0] if usable else None
+
+
+def _music_embed(ctx, title: str, description: str) -> discord.Embed:
+    """Musico-style music reply: command dene wale ka naam/avatar sath."""
+    embed = discord.Embed(
+        title=str(title)[:256],
+        description=str(description)[:4096],
+        color=discord.Color.from_rgb(139, 92, 246),
+    )
+    author = getattr(ctx, "author", None)
+    if author is not None:
+        name = str(getattr(author, "display_name", None)
+                   or getattr(author, "name", None) or author)[:256]
+        avatar = getattr(author, "display_avatar", None) or getattr(author, "avatar", None)
+        icon_url = str(getattr(avatar, "url", "") or "")
+        if icon_url:
+            embed.set_author(name=name, icon_url=icon_url)
+        else:
+            embed.set_author(name=name)
+    return embed
+
+
+async def _send_music_embed(ctx, title: str, description: str):
+    return await ctx.send(
+        embed=_music_embed(ctx, title, description),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+async def _music_voice_guard(ctx) -> bool:
+    """Music command sirf usi voice channel se chalegi jahan bot hai.
+
+    User voice mein na ho ya dusre channel mein ho to baqi music commands
+    jaisi hi embed style mein mana karo, channel mention (blue) embed ke
+    andar hoga:
+    "⛔ You must be in <#channel> to use this command"
+    Bot abhi voice mein na ho to music/pehla voice channel mention hoga."""
+    if not ctx.guild:
+        await _send_music_embed(
+            ctx, "Music Commands",
+            "Music commands work in a server voice channel, not in DM.")
+        return False
+    user_voice = getattr(ctx.author, "voice", None)
+    user_channel = getattr(user_voice, "channel", None)
+    vc = ctx.voice_client
+    bot_channel = getattr(vc, "channel", None) if vc is not None else None
+    if bot_channel is not None and vc.is_connected():
+        if user_channel is not None and user_channel.id == bot_channel.id:
+            return True
+        await _send_music_embed(
+            ctx, "Voice Channel Required",
+            f"⛔ You must be in {_channel_mention(bot_channel)} to use this command")
+        return False
+    afk_id = getattr(getattr(ctx.guild, "afk_channel", None), "id", None)
+    if user_channel is not None and user_channel.id != afk_id:
+        return True
+    suggested = _suggested_voice_channel(ctx)
+    if suggested is not None:
+        await _send_music_embed(
+            ctx, "Voice Channel Required",
+            f"⛔ You must be in {_channel_mention(suggested)} to use this command")
+    else:
+        await _send_music_embed(
+            ctx, "Voice Channel Required",
+            "⛔ You must be in a voice channel to use this command")
+    return False
+
+
 async def ensure_voice(ctx) -> bool:
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
-        return False
-    if not getattr(ctx.author, "voice", None) or not ctx.author.voice.channel:
-        await ctx.send("🎧 Join a voice channel first, then play a song.")
+    if not await _music_voice_guard(ctx):
         return False
     channel = ctx.author.voice.channel
     # AFK channel mein bot bol nahi sakta: green bhi nahi, awaz bhi nahi.
     if getattr(ctx.guild, "afk_channel", None) is not None \
             and channel.id == ctx.guild.afk_channel.id:
-        await ctx.send("🎧 This is the AFK channel. Join a normal voice channel, then play a song.")
+        await _send_music_embed(
+            ctx, "AFK Channel",
+            f"This is the AFK channel. Join a normal voice channel, then use "
+            f"`{PREFIX}play <song>`.")
         return False
     me = getattr(ctx.guild, "me", None)
     if me is not None:
@@ -1899,7 +2525,9 @@ async def ensure_voice(ctx) -> bool:
             print(f"Voice permission missing guild={ctx.guild.id} "
                   f"channel={channel.id} connect={perms.connect} "
                   f"speak={perms.speak}", flush=True)
-            await ctx.send("❌ I need Connect and Speak permission in this voice channel.")
+            await _send_music_embed(
+                ctx, "Permission Needed",
+                "I need Connect and Speak permission in this voice channel.")
             return False
     async with voice_locks[ctx.guild.id]:  # one connect attempt at a time
         vc = ctx.voice_client
@@ -1922,13 +2550,17 @@ async def ensure_voice(ctx) -> bool:
             if ctx.voice_client is not None and ctx.voice_client.is_connected():
                 _ensure_voice_watcher(ctx.guild)
                 return True  # connected despite the stale attempt error
-            await ctx.send("❌ Could not join the voice channel. "
-                           "Please try again in a few seconds.")
+            await _send_music_embed(
+                ctx, "Could Not Join",
+                "Could not join the voice channel. "
+                "Please try again in a few seconds.")
             return False
         vc = ctx.voice_client
         if vc is None or not vc.is_connected():
-            await ctx.send("❌ Could not join the voice channel. "
-                           "Please try again in a few seconds.")
+            await _send_music_embed(
+                ctx, "Could Not Join",
+                "Could not join the voice channel. "
+                "Please try again in a few seconds.")
             return False
         # Stage channel: suppressed bot ki awaz nahi jati, unsuppress try karo.
         me_voice = getattr(me, "voice", None) if me is not None else None
@@ -1939,12 +2571,16 @@ async def ensure_voice(ctx) -> bool:
             except Exception as e:  # noqa: BLE001
                 print(f"Voice unsuppress failed: {type(e).__name__}: {e}", flush=True)
             if getattr(me_voice, "suppress", False):
-                await ctx.send("❌ I am suppressed in this stage channel. "
-                               "Please invite me to speak, then try again.")
+                await _send_music_embed(
+                    ctx, "Suppressed in Stage",
+                    "I am suppressed in this stage channel. "
+                    "Please invite me to speak, then try again.")
                 return False
         if getattr(me_voice, "mute", False):
-            await ctx.send("❌ I am server-muted in this voice channel. "
-                           "Please unmute me, then try again.")
+            await _send_music_embed(
+                ctx, "Server Muted",
+                "I am server-muted in this voice channel. "
+                "Please unmute me, then try again.")
             return False
         _ensure_voice_watcher(ctx.guild)
         print(f"Voice ready guild={ctx.guild.id} channel={channel.id} "
@@ -1959,20 +2595,26 @@ async def play(ctx, *, query: str):
     if not await ensure_voice(ctx):
         return
     if len(queues[ctx.guild.id]) >= MAX_QUEUE:
-        await ctx.send(f"⚠️ Queue is full ({MAX_QUEUE} songs). Please wait.")
+        await _send_music_embed(
+            ctx, "Queue Full",
+            f"The queue is full ({MAX_QUEUE} songs). Please wait for a song "
+            f"to finish, then use `{PREFIX}play <song>` again.")
         return
     try:
         track = await fetch_track(query)
     except Exception as e:  # noqa: BLE001
         print(f"fetch_track failed for {query!r}: {type(e).__name__}: {e}", flush=True)
-        await ctx.send("❌ Song not found, try another name.")
+        await _send_music_embed(
+            ctx, "Song Not Found",
+            f"Song not found. Try another name with `{PREFIX}play <song>`.")
         return
     # HLS manifest download karna bekaar hai; wo stream hi hoga.
     # Sirf idle par pre-download: queue ke 50 songs x 60MB disk bhar denge,
     # queued songs apni bari par stream honge.
     is_hls = ".m3u8" in str(track.get("url", "")).lower()
-    _idle = not (ctx.voice_client and (ctx.voice_client.is_playing()
-                                       or ctx.voice_client.is_paused()))
+    _idle = (ctx.guild.id not in _music_starting
+             and not (ctx.voice_client and (ctx.voice_client.is_playing()
+                                            or ctx.voice_client.is_paused())))
     if not is_hls and _idle and not queues[ctx.guild.id]:
         try:  # pre-download so playback does not depend on CDN streaming
             fd, path = tempfile.mkstemp(prefix="enigma-music-", suffix=".audio")
@@ -2010,7 +2652,7 @@ async def play(ctx, *, query: str):
                     raise RuntimeError("downloaded file is not valid audio")
                 return total
 
-            size = await asyncio.get_running_loop().run_in_executor(None, _download)
+            size = await asyncio.get_running_loop().run_in_executor(_music_executor, _download)
             print(f"Downloaded {track['title']!r}: {size} bytes", flush=True)
             if size > 0:  # ffmpeg validation pehle ho chuki hai
                 track["local_path"] = path
@@ -2028,74 +2670,105 @@ async def play(ctx, *, query: str):
     # Download ke dauran !leave ho sakta hai.
     if not ctx.guild or not ctx.voice_client or not ctx.voice_client.is_connected():
         _delete_track_file(track)
-        await ctx.send("🎧 Voice channel disconnected. Join a voice channel and try again.")
+        await _send_music_embed(
+            ctx, "Voice Disconnected",
+            f"The voice channel disconnected. Join a voice channel and use "
+            f"`{PREFIX}play <song>` again.")
         return
     if len(queues[ctx.guild.id]) >= MAX_QUEUE:  # fetch ke dauran race
         _delete_track_file(track)
-        await ctx.send(f"⚠️ Queue is full ({MAX_QUEUE} songs). Please wait.")
+        await _send_music_embed(
+            ctx, "Queue Full",
+            f"The queue is full ({MAX_QUEUE} songs). Please wait for a song "
+            f"to finish, then use `{PREFIX}play <song>` again.")
         return
     queues[ctx.guild.id].append(track)
     _safe_title = discord.utils.escape_markdown(str(track["title"]))[:200]
-    if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
-        await ctx.send(f"➕ Added to queue: **{_safe_title}** (position {len(queues[ctx.guild.id])})",
-                       allowed_mentions=discord.AllowedMentions.none())
+    if (ctx.guild.id in _music_starting or ctx.voice_client.is_playing()
+            or ctx.voice_client.is_paused()):
+        await _send_music_embed(
+            ctx, "Added to Queue",
+            f"Added **{_safe_title}** to the queue at position "
+            f"{len(queues[ctx.guild.id])}. Use `{PREFIX}queue` to see the queue.")
     else:
         play_next(ctx.guild)
-        await ctx.send(f"🎵 Now playing: **{_safe_title}**",
-                       allowed_mentions=discord.AllowedMentions.none())
+        await _send_music_embed(
+            ctx, "Now Playing",
+            f"Now playing **{_safe_title}**. Use `{PREFIX}pause` to pause "
+            f"or `{PREFIX}skip` to skip.")
 
 
 @bot.command(help="Skip current song")
 async def skip(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client and (ctx.voice_client.is_playing() or ctx.voice_client.is_paused()):
         current = now_playing.get(ctx.guild.id)
         if isinstance(current, dict):
             current["_intentional_stop"] = True
         ctx.voice_client.stop()
-        await ctx.send("⏭️ Skipped.")
+        await _send_music_embed(
+            ctx, "Playback Skipped",
+            f"Skipped the current song. Use `{PREFIX}stop` to stop playback.")
+    elif ctx.guild.id in _music_starting and now_playing.get(ctx.guild.id):
+        # Song abhi prebuffer ho raha hai: flag lagao, start task agla chalaye ga.
+        now_playing[ctx.guild.id]["_intentional_stop"] = True
+        await _send_music_embed(
+            ctx, "Playback Skipped",
+            f"Skipped the current song. Use `{PREFIX}stop` to stop playback.")
     else:
-        await ctx.send("Nothing is playing.")
+        await _send_music_embed(
+            ctx, "Nothing Playing",
+            f"Nothing is playing right now. Use `{PREFIX}play <song>` "
+            f"to start music.")
 
 
 @bot.command(help="Pause music")
 async def pause(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client and ctx.voice_client.is_playing():
         ctx.voice_client.pause()
-        await ctx.send("⏸️ Paused.")
+        await _send_music_embed(
+            ctx, "Playback Paused",
+            f"Music has been paused. Use `{PREFIX}resume` to continue.")
     elif ctx.voice_client and ctx.voice_client.is_paused():
-        await ctx.send("⏸️ Already paused.")
+        await _send_music_embed(
+            ctx, "Playback Paused",
+            f"Music is already paused. Use `{PREFIX}resume` to continue.")
     else:
-        await ctx.send("Nothing is playing.")
+        await _send_music_embed(
+            ctx, "Nothing Playing",
+            f"Nothing is playing right now. Use `{PREFIX}play <song>` "
+            f"to start music.")
 
 
 @bot.command(help="Resume music")
 async def resume(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client and ctx.voice_client.is_paused():
         ctx.voice_client.resume()
-        await ctx.send("▶️ Resumed.")
+        await _send_music_embed(
+            ctx, "Playback Resumed",
+            f"Music has resumed. Use `{PREFIX}pause` to pause.")
     elif ctx.voice_client and ctx.voice_client.is_playing():
-        await ctx.send("▶️ Already playing.")
+        await _send_music_embed(
+            ctx, "Already Playing",
+            f"Music is already playing. Use `{PREFIX}pause` to pause.")
     else:
-        await ctx.send("Nothing is paused.")
+        await _send_music_embed(
+            ctx, "Nothing Paused",
+            f"Nothing is paused. Use `{PREFIX}play <song>` to start music.")
 
 
 @bot.command(help="Stop music and clear queue")
 async def stop(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     _clear_queue_files(ctx.guild.id)
     current = now_playing.get(ctx.guild.id)
@@ -2106,28 +2779,41 @@ async def stop(ctx):
         ctx.voice_client.stop()  # _after deletes the current temp file
     else:
         _delete_track_file(now_playing.pop(ctx.guild.id, None))
-    await ctx.send("⏹️ Stopped, queue cleared.")
+    await _send_music_embed(
+        ctx, "Playback Stopped",
+        f"Music has stopped and the queue has been cleared. "
+        f"Use `{PREFIX}play <song>` to start again.")
 
 
 @bot.command(help="Show music queue")
 async def queue(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     q = queues[ctx.guild.id]
     current = now_playing.get(ctx.guild.id)
-    lines = [f"🎵 Now: **{discord.utils.escape_markdown(str(current['title']))[:200]}**"] if current else ["🎵 Nothing is playing right now."]
+    lines = [f"Now playing: **{discord.utils.escape_markdown(str(current['title']))[:200]}**"] if current else ["Nothing is playing right now."]
     lines += [f"{i}. {discord.utils.escape_markdown(str(t['title']))[:200]}" for i, t in enumerate(q, 1)]
-    await _send_long(ctx, "\n".join(lines),
-                     allowed_mentions=discord.AllowedMentions.none())
+    if not q:
+        lines.append(f"The queue is empty. Use `{PREFIX}play <song>` to add a song.")
+    chunks, chunk = [], ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3800:
+            chunks.append(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        chunks.append(chunk)
+    for i, chunk in enumerate(chunks):
+        await _send_music_embed(
+            ctx, "Music Queue" if i == 0 else "Music Queue (continued)",
+            chunk.strip())
 
 
 @bot.command(help="Bot leaves voice channel")
 async def leave(ctx):
     _remember_music_channel(ctx)
-    if not ctx.guild:
-        await ctx.send("🎧 Music commands work in a server voice channel, not in DM.")
+    if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client:
         _voice_leaving.add(ctx.guild.id)
@@ -2146,9 +2832,15 @@ async def leave(ctx):
         finally:
             _voice_leaving.discard(ctx.guild.id)
             _stop_voice_watcher(ctx.guild.id)
-        await ctx.send("👋 Left the voice channel.")
+        await _send_music_embed(
+            ctx, "Left Voice Channel",
+            f"I have left the voice channel. Use `{PREFIX}play <song>` "
+            f"to bring me back.")
     else:
-        await ctx.send("Bot is not in a voice channel.")
+        await _send_music_embed(
+            ctx, "Not in Voice Channel",
+            f"I am not in a voice channel. Join a voice channel and use "
+            f"`{PREFIX}play <song>`.")
 
 
 async def _send_long(ctx, text: str, allowed_mentions=None):
@@ -2181,25 +2873,31 @@ LIST_TYPES = ("40m", "mega", "100m", "gold rush", "500m")  # each type keeps its
 LIST_RESET_SECONDS = 24 * 60 * 60  # after 24h with no list, numbering auto-resets
 
 
+_state_cache = None
+_state_cache_path = None
+
+
 def _load_state() -> dict:
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """List state memory cache se: har status/count par disk se MBs json
+    parhna voice break karta tha. File sirf pehli dafa parhi jati hai."""
+    global _state_cache, _state_cache_path
+    if _state_cache is None or _state_cache_path != STATE_FILE:
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _state_cache = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _state_cache = {}
+        _state_cache_path = STATE_FILE
+    return _state_cache
 
 
 def _save_state(state: dict):
-    try:
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, STATE_FILE)
-    except OSError as e:
-        print(f"List state save error: {e}", flush=True)
+    global _state_cache, _state_cache_path
+    _state_cache = state
+    _state_cache_path = STATE_FILE
+    # Background write + fsync wahan: loop/disk stall voice ko nahi rokta.
+    _save_json_background(STATE_FILE, state, fsync=True)
 
 
 def _is_heading(line: str) -> bool:
@@ -2228,8 +2926,49 @@ def detect_list_type(text: str) -> str:
 def detect_format(text: str):
     """Table format from the list top, e.g. 20M/40M/50M/100M/200M/500M.
     Umair: har list ke top par format zaroor likha hota hai, sath M laga hota hai."""
-    head = "\n".join(_norm(text).splitlines()[:5])
-    m = re.search(r"\b(\d+)\s*M\b", head)
+    # Heading lines only (NEXT WIN/LOSE se pehle), case-insensitive:
+    # "40m" lowercase heading pehle format None de deti thi, phir saved
+    # history / channel search us list ko 40M query par skip kar deta tha.
+    for line in _norm(text).splitlines():
+        upper = line.upper()
+        if "NEXT WIN" in upper or "NEXT LOSE" in upper:
+            break
+        m = re.search(r"\b(\d+)\s*M\b", line, re.I)
+        if m:
+            return f"{m.group(1)}M"
+    return None
+
+
+def _list_no_of(text):
+    """List number from a list message, normalized ("List #08" -> "8",
+    "List 8" bhi chalega). Query "list 8" se match isi se hota hai."""
+    if not text:
+        return None
+    norm = _norm(text)
+    m = re.search(r"list\s*#\s*0*(\d+)", norm, re.I) \
+        or re.search(r"\blist\s+(?:no\.?\s*)?0*(\d+)\b", norm, re.I)
+    return m.group(1) if m else None
+
+
+def _same_list_no(a, b) -> bool:
+    try:
+        return a is not None and b is not None and int(a) == int(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _entry_format(entry):
+    """Saved entry ka format; purani entries jinka format None save hua
+    tha (lowercase heading) unka format text se dobara detect karo."""
+    if not isinstance(entry, dict):
+        return None
+    return entry.get("format") or detect_format(entry.get("text") or "")
+
+
+def _channel_name_format(channel):
+    """Format from a channel name, e.g. "40m-tables" / fancy font names."""
+    name = _norm(str(getattr(channel, "name", "") or "")).lower()
+    m = re.search(r"(\d+)\s*m\b", name)
     return f"{m.group(1)}M" if m else None
 
 
@@ -2324,15 +3063,15 @@ def _save_last_players_locked(ctx, players: dict, list_no=None, text=None):
             [{"players": old["players"], "list_no": old.get("list_no"),
               "updated": old.get("updated", 0)}] if old.get("players") else [])
     history = [h for h in history if not (
-        str(h.get("list_no")) == str(list_no)
-        and h.get("format") == entry["format"])]
+        _same_list_no(h.get("list_no"), list_no)
+        and _entry_format(h) == entry["format"])]
     history.append({"players": players, "list_no": list_no,
                     "updated": entry["updated"], "text": text,
                     "format": entry["format"]})
     # Last 100 lists per format (Umair), each format saved separately.
     by_format: dict = {}
     for h in history:
-        by_format.setdefault(h.get("format"), []).append(h)
+        by_format.setdefault(_entry_format(h), []).append(h)
     kept = []
     for items in by_format.values():
         kept += items[-100:]
@@ -2370,8 +3109,9 @@ def player_status_text(ctx, name: str) -> str:
         # Named format: exact-format entries from this guild. No format:
         # this channel only. Storage remains per guild/channel/format.
         found = next((h for h in _ordered_saved_entries(ctx, want_format)
-                      if str(h.get("list_no")) == want_list
-                      and (not want_format or h.get("format") == want_format)), None)
+                      if _same_list_no(h.get("list_no"), want_list)
+                      and (not want_format
+                           or _entry_format(h) == want_format)), None)
         if found is None:
             return (f"❌ List # {want_list} is not saved. "
                     f"I keep the last 100 counted lists per format.")
@@ -2421,8 +3161,8 @@ def channel_format(ctx):
     entry = state.get(_players_key(ctx))
     if isinstance(entry, dict):
         for h in reversed(entry.get("history") or [entry]):
-            if h.get("format"):
-                return h["format"]
+            if _entry_format(h):
+                return _entry_format(h)
     return None
 
 
@@ -2443,7 +3183,7 @@ def _all_saved_entries(ctx, fmt=None):
     for k, v in state.items():
         if k.startswith(prefix) and isinstance(v, dict):
             entries += [h for h in (v.get("history") or [v])
-                        if h.get("format") == fmt]
+                        if _entry_format(h) == fmt]
     return entries
 
 
@@ -2455,7 +3195,7 @@ def _ordered_saved_entries(ctx, fmt=None):
     current_entries = []
     if isinstance(current, dict):
         current_entries = [h for h in (current.get("history") or [current])
-                           if not fmt or h.get("format") == fmt]
+                           if not fmt or _entry_format(h) == fmt]
     ordered = list(reversed(current_entries))
     if fmt:
         prefix = f"players:{ctx.guild.id if ctx.guild else 0}:"
@@ -2465,7 +3205,8 @@ def _ordered_saved_entries(ctx, fmt=None):
                 continue
             if k.startswith(prefix) and isinstance(v, dict):
                 others += [h for h in (v.get("history") or [v])
-                           if h.get("format") == fmt]
+                           if _entry_format(h) == fmt]
+        others.sort(key=lambda h: h.get("updated", 0))
         ordered += list(reversed(others))
     return ordered
 
@@ -2474,25 +3215,31 @@ def saved_list_text(ctx, want: str, fmt=None):
     """Full text of a saved list by number (+format), or None."""
     fmt = fmt or channel_format(ctx)
     for h in _ordered_saved_entries(ctx, fmt):
-        if str(h.get("list_no")) != str(want) or not h.get("text"):
+        if not _same_list_no(h.get("list_no"), want) or not h.get("text"):
             continue
-        if fmt and h.get("format") != fmt:
+        if fmt and _entry_format(h) != fmt:
             continue
         return h["text"]
     return None
 
 
 async def _search_channel(channel, want: str, fmt=None):
+    _seen = 0
     async for msg in channel.history(limit=1000):
+        _seen += 1
+        if _seen % 50 == 0:
+            await asyncio.sleep(0)  # loop ko saans do, voice packet late na ho
         if not msg.content or msg.author.bot:
             continue
-        found = re.search(r"list\s*#\s*(\d+)", _norm(msg.content), re.I)
-        if not found or found.group(1) != want or not parse_slot_list(msg.content):
+        if not _same_list_no(_list_no_of(msg.content), want) \
+                or not parse_slot_list(msg.content):
             continue
-        if fmt and detect_format(msg.content) not in (fmt, None):
-            continue
-        if fmt and detect_format(msg.content) is None:
-            continue
+        if fmt:
+            detected = detect_format(msg.content)
+            if detected is not None and detected != fmt:
+                continue
+            if detected is None and _channel_name_format(channel) != fmt:
+                continue
         return msg.content
     return None
 
@@ -2528,7 +3275,11 @@ async def send_full_list(ctx, want: str, fmt=None):
     """@Bot list 41 (no player name): send the whole List # 41 back.
     In a format channel only that format; elsewhere "@Bot list 40M 41"."""
     member = getattr(ctx, "author", None)
+    if not getattr(ctx, "guild", None):
+        await ctx.send("🚫 List commands work in a server, not in DM.")
+        return
     if not is_staff(member):
+        await ctx.send("🚫 Only server staff can use list commands.")
         return
     text = saved_list_text(ctx, want, fmt)
     if not text:
@@ -2538,8 +3289,9 @@ async def send_full_list(ctx, want: str, fmt=None):
             source_ctx = SimpleNamespace(guild=ctx.guild, channel=source_channel)
             _save_last_players(source_ctx, build_players(sections), want, text)
     if not text:
-        await ctx.send(f"❌ List # {want} was not found in this channel's "
-                       f"recent messages.")
+        where = f" ({fmt})" if fmt else ""
+        await ctx.send(f"❌ List # {want}{where} was not found in this "
+                       f"server's recent messages.")
         return
     # Send in chunks under Discord's 2000-character limit, mentions off so
     # the copied @everyone/@here in the list does not ping everyone again.
@@ -2549,6 +3301,9 @@ async def send_full_list(ctx, want: str, fmt=None):
 async def send_player_status(ctx, name: str):
     # Player status is for server staff only (Umair, 2026-12-15).
     member = getattr(ctx, "author", None)
+    if not getattr(ctx, "guild", None):
+        await ctx.send("🚫 Player status works in a server, not in DM.")
+        return
     if not is_staff(member):
         await ctx.send("🚫 Only server staff can check player status.")
         return
@@ -2619,8 +3374,7 @@ def status_from_list_text(ctx, text: str, query: str) -> str:
     sections = parse_slot_list(text)
     if sections is None:
         return "❌ That message is not a win/lose list."
-    m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    _save_last_players(ctx, build_players(sections), m.group(1) if m else None, text)
+    _save_last_players(ctx, build_players(sections), _list_no_of(text), text)
     return player_status_text(ctx, query)
 
 
@@ -2667,13 +3421,12 @@ async def send_slot_count(ctx, text: str, sections):
     else:
         result_line = f"Unequal List 😳😏🙄🤦‍♂️\nLose is more by {lose_total - win_total} 😳😏🙄🤦‍♂️"
 
-    _m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    _save_last_players(ctx, build_players(sections), _m.group(1) if _m else None, text)
+    _save_last_players(ctx, build_players(sections), _list_no_of(text), text)
 
     lines = extract_list_heading(text) + ["@everyone @here"]
-    m = re.search(r"list\s*#\s*(\d+)", _norm(text), re.I)
-    if m:
-        lines.append(f"List # {m.group(1)}")
+    _no = _list_no_of(text)
+    if _no:
+        lines.append(f"List # {_no}")
     lines.append(f"{win_total}W/{lose_total}L "
                  f"{'🤩🥳🎉🎊' if win_total == lose_total else '😳😏🙄🤦‍♂️'}")
     lines.append(result_line)
@@ -2751,8 +3504,12 @@ async def send_list_count(ctx, text: str):
 
 @bot.command(help="Count items in a list", aliases=["list", "gino"])
 async def count(ctx, *, text: str = ""):
+    if not ctx.guild:
+        await ctx.send("🚫 List commands work in a server, not in DM.")
+        return
     if not is_staff(getattr(ctx, "author", None)):
-        return  # list counting is staff-only; no reply to others
+        await ctx.send("🚫 Only server staff can use list commands.")
+        return
     low = text.strip().lower()
     m_full = re.fullmatch(r"(?:(\d+)\s*m\s+)?#?(\d+)", low)
     if m_full:
@@ -2781,7 +3538,7 @@ async def status(ctx, *, name: str = ""):
 @bot.command(help="Ask the AI anything", aliases=["ai", "chat"])
 async def ask(ctx, *, text: str = ""):
     if not OPENAI_API_KEY:
-        await ctx.send("⚠️ AI is not set up yet (OPENAI_API_KEY missing).")
+        await ctx.send("⚠️ AI chat is not set up yet. Please try again later.")
         return
     if not text.strip():
         await ctx.send(f"Ask me something 😄 `{PREFIX}ask <message>`")
@@ -2805,27 +3562,26 @@ async def tone(ctx, *, text: str = ""):
     """!tone list | !tone <name> | !tone <name> <prompt> (nayi tone save).
     Tone har user ki apni hai aur har channel mein alag set hoti hai."""
     text = text.strip()
+    _send = ctx.send
+    async def send(*a, **kw):
+        return await _send(*a, allowed_mentions=NO_PING, **kw)
     tones = all_tones()
     if not text:
         cur = tones[current_tone_key(ctx.message)][0]
-        await ctx.send(f"🎭 Your tone in this channel: **{cur}**\n"
+        await send(f"🎭 Your tone in this channel: **{cur}**\n"
                        f"`{PREFIX}tone list` — all tones • `{PREFIX}tone <name>` — change your tone")
         return
     if text.lower() == "list":
         cur = current_tone_key(ctx.message)
-        lines = ["🎭 **AI Tones:**"]
-        for key, (name, _prompt) in tones.items():
-            lines.append(f"• **{name}**" + (" ✅ (current)" if key == cur else ""))
-        lines.append(f"`{PREFIX}tone <name>` — change your tone • "
-                     f"`{PREFIX}tone <name> <prompt>` — save a new tone")
-        chunk = ""
-        for line in lines:
-            if len(chunk) + len(line) + 1 > 1900:
-                await ctx.send(chunk)
-                chunk = ""
-            chunk += line + "\n"
-        if chunk.strip():
-            await ctx.send(chunk)
+        names = ", ".join(f"**{name}**" + (" ✅" if key == cur else "")
+                          for key, (name, _prompt) in tones.items())
+        lines = ["🎭 **AI Tones:** " + names,
+                 f"`{PREFIX}tone <name>` — change • `{PREFIX}tone <name> <prompt>` — save new"]
+        for chunk in _chunks("\n".join(lines)):
+            await send(chunk)
+        return
+    if text.lower() in ("delete", "remove"):
+        await send(f"⚠️ Usage: `{PREFIX}tone delete <name>`")
         return
     delete_match = re.match(r"(?:delete|remove)\s+(.+)$", text, re.I)
     if delete_match:
@@ -2835,13 +3591,13 @@ async def tone(ctx, *, text: str = ""):
             key = next((k for k in tones
                         if k.replace("_", "") == key.replace("_", "")), key)
         if key in BUILTIN_TONES:
-            await ctx.send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be deleted.")
+            await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be deleted.")
             return
         if key not in _custom_tones:
-            await ctx.send(f"❌ Tone **{name}** not found. See `{PREFIX}tone list`.")
+            await send(f"❌ Tone **{name}** not found. See `{PREFIX}tone list`.")
             return
         if _custom_tone_owners.get(key) != ctx.author.id:
-            await ctx.send(f"⚠️ Tone **{_custom_tones[key][0]}** belongs to another user and cannot be deleted by you.")
+            await send(f"⚠️ Tone **{_custom_tones[key][0]}** belongs to another user and cannot be deleted by you.")
             return
         display = _custom_tones[key][0]
         del _custom_tones[key]
@@ -2850,7 +3606,7 @@ async def tone(ctx, *, text: str = ""):
             if chosen == key:
                 _tone_choice[slot] = AI_DEFAULT_TONE
         _tones_save()
-        await ctx.send(f"🗑️ Tone deleted: **{display}**")
+        await send(f"🗑️ Tone deleted: **{display}**")
         return
     # Spaced tone names bhi chalein: "!tone flirty female", "!tone boy friend".
     spaced = _tone_key(text)
@@ -2859,60 +3615,64 @@ async def tone(ctx, *, text: str = ""):
     if spaced in tones:
         _tone_choice[_tone_slot(ctx.message)] = spaced
         _tones_save()
-        await ctx.send(f"🎭 Tone set: **{tones[spaced][0]}** (only yours, for this channel)")
+        await send(f"🎭 Tone set: **{tones[spaced][0]}** (only yours, for this channel)")
         return
     parts = text.split(None, 1)
     key = _tone_key(parts[0])
     if len(parts) == 1:
         if key not in tones:
-            await ctx.send(f"❌ Tone **{parts[0]}** not found. See `{PREFIX}tone list`.")
+            await send(f"❌ Tone **{parts[0]}** not found. See `{PREFIX}tone list`.")
             return
         _tone_choice[_tone_slot(ctx.message)] = key
         _tones_save()
-        await ctx.send(f"🎭 Tone set: **{tones[key][0]}** (only yours, for this channel)")
+        await send(f"🎭 Tone set: **{tones[key][0]}** (only yours, for this channel)")
         return
     prompt = parts[1].strip()
-    if key in ("list", "delete", "remove"):
-        await ctx.send(f"⚠️ **{parts[0]}** is a reserved tone name. Use a new name.")
-        return
     if len(parts[0]) > 32:
-        await ctx.send("⚠️ Warning: Tone name is too long. Maximum 32 characters.")
+        await send("⚠️ Warning: Tone name is too long. Maximum 32 characters.")
+        return
+    if not re.fullmatch(r"[^\W_][\w-]{0,31}", parts[0]):
+        await send("⚠️ Tone name: letters, numbers, `_` or `-` only (max 32).")
+        return
+    if key in ("list", "delete", "remove"):
+        await send(f"⚠️ **{parts[0]}** is a reserved tone name. Use a new name.")
         return
     if key in BUILTIN_TONES:
-        await ctx.send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be overwritten. "
+        await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be overwritten. "
                        "Use a new name.")
         return
     if len(prompt) < 10:
-        await ctx.send(f"⚠️ Prompt is too short. Usage: `{PREFIX}tone <name> <prompt>`")
+        await send(f"⚠️ Prompt is too short. Usage: `{PREFIX}tone <name> <prompt>`")
         return
     if len(prompt) > MAX_TONE_PROMPT_CHARS:
-        await ctx.send("⚠️ Warning: Tone prompt is too long. "
+        await send("⚠️ Warning: Tone prompt is too long. "
                        f"Maximum {MAX_TONE_PROMPT_CHARS} characters. "
                        "Please shorten it and save again.")
         return
     if key in _custom_tones and _custom_tone_owners.get(key) != ctx.author.id:
-        await ctx.send(f"⚠️ Tone **{_custom_tones[key][0]}** already exists and "
+        await send(f"⚠️ Tone **{_custom_tones[key][0]}** already exists and "
                        "belongs to another user. Use a new name.")
         return
     if key not in _custom_tones:
         owned = sum(1 for owner in _custom_tone_owners.values()
                     if owner == ctx.author.id)
         if owned >= MAX_CUSTOM_TONES_PER_USER:
-            await ctx.send("⚠️ Warning: Your tone limit is full "
+            await send("⚠️ Warning: Your tone limit is full "
                            f"({MAX_CUSTOM_TONES_PER_USER} personal tones). "
                            "Delete an old tone to save a new one.\n"
                            f"Use: `{PREFIX}tone delete <name>`",
                            delete_after=10)
             return
         if len(_custom_tones) >= MAX_CUSTOM_TONES:
-            await ctx.send("⚠️ The custom tone limit has been reached. "
+            await send("⚠️ The custom tone limit has been reached. "
                            "Please use an existing tone.")
             return
+    is_update = key in _custom_tones
     _custom_tones[key] = (parts[0], prompt)
     _custom_tone_owners[key] = ctx.author.id
     _tone_choice[_tone_slot(ctx.message)] = key
     _tones_save()
-    await ctx.send(f"✅ New tone saved: **{parts[0]}** — and set as your tone.")
+    await send(f"✅ Tone {'updated' if is_update else 'saved'}: **{parts[0]}** — set as your tone.")
 
 
 @bot.command(help="Check bot speed")
@@ -2952,6 +3712,7 @@ async def help(ctx):
         return
     embed.add_field(name="🎵 Music", inline=False, value=(
         f"`{PREFIX}play <song or link>` — Play a song\n"
+        "`@Enigma Bot play <song or link>` — Play a song (commands work without ! after a mention)\n"
         f"`{PREFIX}skip` — Skip current song • `{PREFIX}pause` — Pause music • "
         f"`{PREFIX}resume` — Resume music\n"
         f"`{PREFIX}stop` — Stop music and clear queue • `{PREFIX}queue` — Show music queue • "
@@ -2978,35 +3739,87 @@ async def help(ctx):
 
 @bot.event
 async def on_command_error(ctx, error):
+    # Wrong-use / permission / DM: har command par clear English warning,
+    # bot chup nahi rahega. Unknown command sirf tab warn hoga jab wo
+    # hamari command se milti-julti ho, taake dusre bots ki !commands
+    # par hamara bot beech mein na bole.
+    usage = {
+        "kick": f"`{PREFIX}kick <user> [reason]`",
+        "ban": f"`{PREFIX}ban <user> [reason]`",
+        "unban": f"`{PREFIX}unban <user ID>`",
+        "mute": f"`{PREFIX}mute <user> <minutes> [reason]`",
+        "unmute": f"`{PREFIX}unmute <user>`",
+        "clear": f"`{PREFIX}clear <number>`",
+        "slowmode": f"`{PREFIX}slowmode <seconds>`",
+        "lock": f"`{PREFIX}lock`", "unlock": f"`{PREFIX}unlock`",
+        "spamword": f"`{PREFIX}spamword add/remove/list <word>`",
+        "play": f"`{PREFIX}play <song or link>`",
+        "skip": f"`{PREFIX}skip`", "pause": f"`{PREFIX}pause`",
+        "resume": f"`{PREFIX}resume`", "stop": f"`{PREFIX}stop`",
+        "queue": f"`{PREFIX}queue`", "leave": f"`{PREFIX}leave`",
+        "count": f"`{PREFIX}count <list>`", "status": f"`{PREFIX}status <player>`",
+        "ask": f"`{PREFIX}ask <message>`", "forgetme": f"`{PREFIX}forgetme`",
+        "tone": f"`{PREFIX}tone list` / `{PREFIX}tone <name>` / `{PREFIX}tone delete <name>`",
+        "ping": f"`{PREFIX}ping`", "help": f"`{PREFIX}help`",
+    }
+    cmd_name = getattr(getattr(ctx, "command", None), "name", None)
     if isinstance(error, commands.CommandNotFound):
-        return
-    print(f"Command error: {error!r}", flush=True)
-    original = getattr(error, "original", None)
-    if isinstance(original, discord.Forbidden):
-        await ctx.send("🚫 I do not have permission to do that. Please check my role permissions.")
-        return
-    if isinstance(original, discord.NotFound):
-        await ctx.send("⚠️ That was not found.")
-        return
-    if isinstance(error, commands.NoPrivateMessage):
-        text = "🚫 This command works in a server, not in DM."
-    elif isinstance(error, commands.MissingPermissions):
-        text = "🚫 Only moderators can use this command."
-    elif isinstance(error, commands.BotMissingPermissions):
-        text = "🚫 I do not have permission to do that. Please check my role permissions."
-    elif isinstance(error, (commands.MemberNotFound, commands.UserNotFound)):
-        text = "⚠️ That user was not found. Please mention a valid member."
-    elif isinstance(error, commands.CommandOnCooldown):
-        text = f"⏳ Please wait {error.retry_after:.0f} seconds and try again."
-    elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
-        text = f"⚠️ Something is missing or invalid. See `{PREFIX}help`."
+        invoked = str(getattr(ctx, "invoked_with", "") or "").lower()
+        known = {}
+        for cmd in bot.commands:
+            known[cmd.name.lower()] = cmd.name
+            for alias in cmd.aliases:
+                known[alias.lower()] = alias
+        close = difflib.get_close_matches(invoked, known, n=1, cutoff=0.72)
+        if not close:
+            return  # dusre bot ki command ho sakti hai; chup raho
+        text = (f"⚠️ Unknown command `{PREFIX}{invoked}`. "
+                f"Did you mean `{PREFIX}{known[close[0]]}`? See `{PREFIX}help`.")
+        cmd_name = known[close[0]]
     else:
-        text = f"⚠️ Command failed. Please check the command and try again. See `{PREFIX}help`."
+        print(f"Command error: {error!r}", flush=True)
+        original = getattr(error, "original", None)
+        if isinstance(original, discord.Forbidden):
+            text = "🚫 I do not have permission to do that. Please check my role permissions."
+        elif isinstance(original, discord.NotFound):
+            text = "⚠️ That was not found."
+        elif isinstance(error, commands.NoPrivateMessage):
+            text = "🚫 This command works in a server, not in DM."
+        elif isinstance(error, commands.MissingPermissions):
+            missing = ", ".join(p.replace("_", " ").title()
+                                for p in getattr(error, "missing_permissions", []))
+            text = ("🚫 Only moderators can use this command."
+                    + (f" Missing permission: {missing}." if missing else ""))
+        elif isinstance(error, commands.BotMissingPermissions):
+            missing = ", ".join(p.replace("_", " ").title()
+                                for p in getattr(error, "missing_permissions", []))
+            text = ("🚫 I do not have permission to do that. Please check my role permissions."
+                    + (f" Missing permission: {missing}." if missing else ""))
+        elif isinstance(error, commands.CheckFailure):
+            text = "🚫 You do not have permission to use this command."
+        elif isinstance(error, commands.DisabledCommand):
+            text = "⚠️ This command is disabled right now."
+        elif isinstance(error, (commands.MemberNotFound, commands.UserNotFound)):
+            text = "⚠️ That user was not found. Please mention a valid member."
+        elif isinstance(error, commands.ChannelNotFound):
+            text = "⚠️ That channel was not found. Please mention a valid channel."
+        elif isinstance(error, commands.CommandOnCooldown):
+            text = f"⏳ Please wait {error.retry_after:.0f} seconds and try again."
+        elif isinstance(error, (commands.MissingRequiredArgument,
+                                commands.BadArgument,
+                                commands.TooManyArguments,
+                                commands.UserInputError)):
+            text = f"⚠️ Wrong use. Usage: {usage.get(cmd_name, f'`{PREFIX}help`')}"
+        else:
+            text = f"⚠️ Command failed. Please check the command and try again. See `{PREFIX}help`."
     try:
-        await ctx.send(text)
+        # Music commands ka har reply ek hi embed style mein hoga.
+        if cmd_name in ("play", "skip", "pause", "resume", "stop", "queue", "leave"):
+            await _send_music_embed(ctx, "Music Command", text)
+        else:
+            await ctx.send(text)
     except discord.HTTPException:
         pass
-
 
 if __name__ == "__main__":
     if not TOKEN or TOKEN == "YOUR_TOKEN_HERE":
