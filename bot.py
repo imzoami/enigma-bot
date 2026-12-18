@@ -1667,11 +1667,20 @@ except OSError:
 # extractor_retries=0: YouTube bot-verification ("Sign in to confirm
 # you're not a bot") par yt-dlp khud baar baar retry na kare; pehli
 # verification par hi ruk kar JioSaavn fallback chalega (neeche dekho).
+# source_address default mein NAHI hai (2026-12-18): pehle "0.0.0.0"
+# IPv4 force karta tha; ab host ka default network rasta test hoga.
+# Default rasta network error de to _ytdlp_extract ek baar purani
+# IPv4 setting se fallback karega (verification/429 par kabhi nahi,
+# wo bypass hoga). Rollback chahiye to env MUSIC_SOURCE_ADDRESS=0.0.0.0
+# set kar do, code change ki zaroorat nahi.
 YTDL_OPTS = {"format": "bestaudio[abr<=96]/bestaudio/best", "noplaylist": True,
              "quiet": True, "default_search": "ytsearch1",
-             "source_address": "0.0.0.0", "retries": 1,
+             "retries": 1,
              "fragment_retries": 2, "extractor_retries": 0,
              "socket_timeout": 20}
+_MUSIC_SOURCE_ADDRESS = os.environ.get("MUSIC_SOURCE_ADDRESS", "").strip()
+if _MUSIC_SOURCE_ADDRESS:
+    YTDL_OPTS["source_address"] = _MUSIC_SOURCE_ADDRESS
 # -threads 1: ffmpeg free host ki sari CPU na le. -compression_level 3:
 # libopus complexity default 10 se kam (benchmark mein ~40% kam CPU),
 # quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
@@ -1802,10 +1811,23 @@ class YouTubeVerificationError(RuntimeError):
     """YouTube ne bot-verification manga; is par retry kabhi nahi."""
 
 
+class YouTubeRateLimitError(YouTubeVerificationError):
+    """YouTube ne 429 / too many requests kaha; foran cooldown.
+
+    VerificationError ki subclass hai taake purani except wali jagah
+    isay bhi pakar kar retries band kar dein aur JioSaavn chalaye.
+    """
+
+
 _YOUTUBE_VERIFICATION_MARKERS = (
     "sign in to confirm", "not a bot", "confirm you're not a bot",
     "confirm you’re not a bot", "unusual traffic",
     "verify you are human", "captcha",
+)
+
+_YOUTUBE_RATE_LIMIT_MARKERS = (
+    "http error 429", "429: too many requests", "too many requests",
+    "rate limit", "rate-limit", "ratelimit",
 )
 
 
@@ -1814,15 +1836,37 @@ def _is_youtube_verification_error(err) -> bool:
     return any(marker in text for marker in _YOUTUBE_VERIFICATION_MARKERS)
 
 
+def _is_youtube_rate_limit_error(err) -> bool:
+    text = str(err or "").lower()
+    return any(marker in text for marker in _YOUTUBE_RATE_LIMIT_MARKERS)
+
+
+def _is_youtube_block_error(err) -> bool:
+    """Verification ya 429: dono par YouTube retry band, JioSaavn chalega."""
+    return (_is_youtube_verification_error(err)
+            or _is_youtube_rate_limit_error(err))
+
+
+def _youtube_block_error(err):
+    """Error ko sahi type mein badlo: 429 alag, verification alag."""
+    if _is_youtube_rate_limit_error(err):
+        return YouTubeRateLimitError(str(err))
+    return YouTubeVerificationError(str(err))
+
+
 def _youtube_cooldown_remaining(now=None) -> float:
     now = time.monotonic() if now is None else now
     with _youtube_state_lock:
         return max(0.0, _youtube_cooldown_until - now)
 
 
-def _record_youtube_verification_failure(now=None) -> float:
-    """Ek verification failure note karo; threshold par cooldown shuru.
+def _record_youtube_verification_failure(now=None, immediate=False) -> float:
+    """Ek block failure note karo; threshold par cooldown shuru.
 
+    Verification par threshold (default 2) ke baad cooldown lagta hai.
+    429 / too many requests par immediate=True: YouTube khud keh raha
+    hai ruk jao, is liye pehli baar par hi cooldown, warna har agla
+    song bhi wahi failed request bhej kar user ko wait karaye ga.
     Return: cooldown ke baqi seconds (0 = abi cooldown nahi laga).
     """
     global _youtube_verification_failures, _youtube_cooldown_until
@@ -1831,7 +1875,8 @@ def _record_youtube_verification_failure(now=None) -> float:
         if _youtube_cooldown_until > now:
             return _youtube_cooldown_until - now
         _youtube_verification_failures += 1
-        if _youtube_verification_failures >= YOUTUBE_VERIFICATION_THRESHOLD:
+        if immediate or (_youtube_verification_failures
+                         >= YOUTUBE_VERIFICATION_THRESHOLD):
             _youtube_verification_failures = 0
             _youtube_cooldown_until = now + YOUTUBE_COOLDOWN_SECONDS
             return float(YOUTUBE_COOLDOWN_SECONDS)
@@ -1888,6 +1933,62 @@ def _run_limited_extraction(fn, arg):
     aur ek hi IP se YouTube par requests ki bheed na lage."""
     with _extraction_semaphore:
         return fn(arg)
+
+
+# Default network rasta (source_address ke baghair) fail ho to ek baar
+# purani IPv4 setting se try. Sirf network error par: verification/429
+# par dusra rasta try karna bypass hoga, is liye wahan kabhi nahi.
+# Fallback kamyab ho jaye to is process ke liye wahi rasta yaad rahega
+# taake har song pehle fail ho kar wait na karaye; bot restart par
+# default rasta dobara test hoga.
+_NETWORK_ERROR_MARKERS = (
+    "timed out", "timeout", "connection", "network is unreachable",
+    "name or service not known", "temporary failure in name resolution",
+    "getaddrinfo failed", "urlopen error", "remote end closed",
+    "eof occurred", "errno 101", "errno 110", "errno 111",
+    "cannot assign requested address", "address family not supported",
+)
+_ytdlp_ipv4_fallback_ok = False
+_ytdlp_route_lock = threading.Lock()
+
+
+def _is_network_error(err) -> bool:
+    if _is_youtube_block_error(err):
+        return False
+    text = str(err or "").lower()
+    return any(marker in text for marker in _NETWORK_ERROR_MARKERS)
+
+
+def _ytdlp_extract(target: str, opts: dict):
+    """yt-dlp extraction, default network rasta pehle.
+
+    Network error aaye aur opts mein source_address na ho to ek baar
+    source_address="0.0.0.0" (purani IPv4 setting) se fallback.
+    Verification/429 ya video unavailable jaisay error par koi
+    fallback nahi, error seedha wapas jayega.
+    """
+    global _ytdlp_ipv4_fallback_ok
+    with _ytdlp_route_lock:
+        prefer_ipv4 = _ytdlp_ipv4_fallback_ok
+    use_opts = opts
+    if prefer_ipv4 and "source_address" not in opts:
+        use_opts = {**opts, "source_address": "0.0.0.0"}
+    try:
+        with yt_dlp.YoutubeDL(use_opts) as ydl:
+            return ydl.extract_info(target, download=False)
+    except Exception as e:  # noqa: BLE001
+        if "source_address" in use_opts or not _is_network_error(e):
+            raise
+        print(f"Default network route failed ({e}); "
+              f"retrying once with source_address=0.0.0.0", flush=True)
+        fallback_opts = {**opts, "source_address": "0.0.0.0"}
+        with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+        with _ytdlp_route_lock:
+            _ytdlp_ipv4_fallback_ok = True
+        print("IPv4 fallback route works; using it until restart",
+              flush=True)
+        return info
 
 def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
     """Rank YouTube results like a listener expects: exact title/artist first.
@@ -1972,13 +2073,12 @@ def _fetch_youtube_exact(query: str) -> dict:
         try:
             # Flat search first: rank metadata fast, extract only the winner.
             flat_opts = {**YTDL_OPTS, "extract_flat": "in_playlist"}
-            with yt_dlp.YoutubeDL(flat_opts) as ydl:
-                info = ydl.extract_info(f"ytsearch10:{variant}", download=False)
+            info = _ytdlp_extract(f"ytsearch10:{variant}", flat_opts)
         except Exception as e:  # noqa: BLE001
-            if _is_youtube_verification_error(e):
-                # Bot-verification: dusra variant/retry bilkul nahi,
+            if _is_youtube_block_error(e):
+                # Verification/429: dusra variant/retry bilkul nahi,
                 # foran ruk kar caller JioSaavn fallback chalaye ga.
-                raise YouTubeVerificationError(str(e)) from e
+                raise _youtube_block_error(e) from e
             last_err = e
             continue
         for entry in (info or {}).get("entries") or []:
@@ -2004,13 +2104,12 @@ def _fetch_youtube_exact(query: str) -> dict:
         if candidate.get("ie_key") == "Youtube" and not str(target).startswith("http"):
             target = f"https://www.youtube.com/watch?v={target}"
         try:
-            with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-                info = ydl.extract_info(target, download=False)
+            info = _ytdlp_extract(target, YTDL_OPTS)
             track = _track_from_info(info, query)
         except Exception as e:  # noqa: BLE001
-            if _is_youtube_verification_error(e):
-                # Bot-verification: baqi candidates bhi try nahi honge.
-                raise YouTubeVerificationError(str(e)) from e
+            if _is_youtube_block_error(e):
+                # Verification/429: baqi candidates bhi try nahi honge.
+                raise _youtube_block_error(e) from e
             last_err = e
             continue
         print(f"YouTube exact search {query!r} -> {track.get('title')!r} "
@@ -2019,27 +2118,30 @@ def _fetch_youtube_exact(query: str) -> dict:
     raise RuntimeError(f"no playable YouTube results: {last_err}")
 
 def _fetch_with_ytdlp(target: str):
-    with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-        return ydl.extract_info(target, download=False)
+    return _ytdlp_extract(target, YTDL_OPTS)
 
 
 async def _fetch_track_uncached(query: str) -> dict:
     loop = asyncio.get_running_loop()
     if query.startswith(("http://", "https://")):
         # Explicit link user ne khud diya hai: ek hi try, retry nahi.
-        # Verification aaye to cooldown note hoga taake aane wali search
-        # requests direct JioSaavn jayen; link ka song JioSaavn par naam
-        # se dhoondhna mumkin nahi, is liye error wapas jayega.
+        # Verification/429 aaye to cooldown note hoga taake aane wali
+        # search requests direct JioSaavn jayen; link ka song JioSaavn
+        # par naam se dhoondhna mumkin nahi, is liye error wapas jayega.
+        # Sirf YouTube link par: kisi aur site ka 429 YouTube cooldown
+        # nahi lagaye ga.
+        is_youtube_link = "youtube." in query or "youtu.be" in query
         try:
             info = await loop.run_in_executor(
                 _music_executor, _run_limited_extraction,
                 _fetch_with_ytdlp, query)
         except Exception as e:  # noqa: BLE001
-            if _is_youtube_verification_error(e):
-                _record_youtube_verification_failure()
-                raise YouTubeVerificationError(str(e)) from e
+            if is_youtube_link and _is_youtube_block_error(e):
+                _record_youtube_verification_failure(
+                    immediate=_is_youtube_rate_limit_error(e))
+                raise _youtube_block_error(e) from e
             raise
-        if "youtube." in query or "youtu.be" in query:
+        if is_youtube_link:
             _record_youtube_success()
     else:
         cooldown = _youtube_cooldown_remaining()
@@ -2054,11 +2156,14 @@ async def _fetch_track_uncached(query: str) -> dict:
                 _record_youtube_success()
                 return track
             except YouTubeVerificationError as yt_err:
-                # Retries yahin band: seedha JioSaavn, aur repeated
-                # verification par YouTube cooldown lag jayega.
-                remaining = _record_youtube_verification_failure()
-                print(f"YouTube bot verification ({yt_err}); stopping "
-                      f"YouTube retries, trying JioSaavn"
+                # Retries yahin band: seedha JioSaavn. Repeated
+                # verification par cooldown, 429 par foran cooldown.
+                rate_limited = isinstance(yt_err, YouTubeRateLimitError)
+                remaining = _record_youtube_verification_failure(
+                    immediate=rate_limited)
+                print(f"YouTube {'rate limit 429' if rate_limited else 'bot verification'} "
+                      f"({yt_err}); stopping YouTube retries, "
+                      f"trying JioSaavn"
                       + (f"; YouTube cooldown {remaining:.0f}s"
                          if remaining > 0 else ""), flush=True)
             except Exception as yt_err:  # noqa: BLE001
