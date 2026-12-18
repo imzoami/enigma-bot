@@ -10,6 +10,9 @@ Put your bot token below where it says YOUR_TOKEN_HERE, or set DISCORD_TOKEN.
 
 Run:  DISCORD_TOKEN=... .venv/bin/python bot.py
 Optional env: WELCOME_CHANNEL_ID, COMMAND_PREFIX (default !)
+Music env (optional): YOUTUBE_API_KEY (YouTube Data API v3 key; sirf
+        search/metadata ke liye, audio phir bhi yt-dlp/JioSaavn se),
+        YOUTUBE_API_SEARCH=0 (key ho phir bhi API search band)
 AI env: OPENAI_API_KEY (zaroori), OPENAI_MODEL (default gpt-5.4-mini),
         OPENAI_REASONING_EFFORT, AI_CHANNEL_IDS, AI_MAX_OUTPUT_TOKENS,
         AI_MAX_HISTORY, AI_COOLDOWN_SECONDS, AI_MEMORY_FILE, AI_ALLOW_DM, AI_DEFAULT_TONE
@@ -24,6 +27,7 @@ DM personal hai: DM mein spam-word delete nahi hota; server mein spam fast delet
 import asyncio
 import copy
 import difflib
+import html
 import json
 import os
 import queue as _queue
@@ -34,6 +38,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -216,7 +221,7 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-5.4-mini").strip()
 OPENAI_REASONING = os.environ.get("OPENAI_REASONING_EFFORT", "low").strip().lower()
 AI_MAX_OUTPUT_TOKENS = _env_int("AI_MAX_OUTPUT_TOKENS", 900)   # reasoning tokens bhi isi mein ginte hain
 AI_MAX_HISTORY = max(2, _env_int("AI_MAX_HISTORY", 12))        # har user ke aakhri N messages
-AI_COOLDOWN = max(0.0, _env_float("AI_COOLDOWN_SECONDS", 4.0))
+AI_COOLDOWN = max(0.0, _env_float("AI_COOLDOWN_SECONDS", 2.0))
 AI_MEMORY_FILE = os.environ.get("AI_MEMORY_FILE", os.path.join(BASE_DIR, "ai_memory.json"))
 AI_ALLOW_DM = os.environ.get("AI_ALLOW_DM", "1").strip() != "0"
 # Optional owner-only remote archive for DM history. If the URL is not set,
@@ -485,10 +490,10 @@ async def _firebase_dm_archive(uid: int, user_text: str, answer: str,
         "ts": int(now.timestamp()),
     }
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload) as resp:
-                await resp.read()
+        session = _http_session()
+        async with session.post(url, json=payload,
+                                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            await resp.read()
     except Exception as e:  # noqa: BLE001 - archive must never break chat
         print(f"Remote archive save error: {type(e).__name__}", flush=True)
 
@@ -530,20 +535,35 @@ def _extract_text(data: dict) -> str:
     return "\n".join(parts).strip()
 
 
+_shared_http_session = None
+
+
+def _http_session():
+    """Ek hi aiohttp session: har AI/archive call par naya TCP+TLS
+    handshake nahi hoga, connection reuse se reply fast aayega."""
+    global _shared_http_session
+    if _shared_http_session is None or _shared_http_session.closed:
+        connector = aiohttp.TCPConnector(
+            limit=20, ttl_dns_cache=300, enable_cleanup_closed=True)
+        _shared_http_session = aiohttp.ClientSession(
+            connector=connector, trust_env=True)
+    return _shared_http_session
+
+
 async def _openai_post(payload: dict):
-    timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-        async with session.post(
-            "https://api.openai.com/v1/responses",
-            headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
-                     "Content-Type": "application/json"},
-            json=payload,
-        ) as resp:
-            try:
-                data = await resp.json(content_type=None)
-            except Exception:  # noqa: BLE001
-                data = {}
-            return resp.status, data if isinstance(data, dict) else {}
+    session = _http_session()
+    async with session.post(
+        "https://api.openai.com/v1/responses",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                 "Content-Type": "application/json"},
+        json=payload,
+        timeout=aiohttp.ClientTimeout(total=45),
+    ) as resp:
+        try:
+            data = await resp.json(content_type=None)
+        except Exception:  # noqa: BLE001
+            data = {}
+        return resp.status, data if isinstance(data, dict) else {}
 
 
 class OpenAIKeyExpiredError(RuntimeError):
@@ -732,9 +752,19 @@ def _bot_raw_names(message) -> list[str]:
     return out
 
 
+_name_variant_cache: dict = {}
+
+
 def _bot_name_variant_tuples(message) -> set[tuple]:
+    # Naam wahi ho to variants cache se: har message par fancy-font
+    # folding dobara nahi hogi. Naam change ho to key badal jayegi,
+    # naya naam agle message se chalega (purani rule barkarar).
+    cache_key = tuple(_bot_raw_names(message))
+    cached = _name_variant_cache.get(cache_key)
+    if cached is not None:
+        return cached
     variants = set()
-    for raw in _bot_raw_names(message):
+    for raw in cache_key:
         tokens = _name_tokens(raw)
         if not tokens:
             continue
@@ -773,7 +803,11 @@ def _bot_name_variant_tuples(message) -> set[tuple]:
                 variants.add((stripped,))
             if "'" in token:
                 variants.add((token.replace("'", ""),))
-    return {v for v in variants if v and any(v)}
+    result = {v for v in variants if v and any(v)}
+    if len(_name_variant_cache) > 64:
+        _name_variant_cache.clear()
+    _name_variant_cache[cache_key] = result
+    return result
 
 
 def _bot_name_variants(message: discord.Message) -> set[str]:
@@ -825,7 +859,9 @@ def _display_name_rest(message: discord.Message):
     if not content.strip():
         return None
     variants = _bot_name_variant_tuples(message)
-    folded, index_map = _fold_with_map(content)
+    # Naam message ke start par hota hai: lambi list/chat poori fold
+    # karna bekaar CPU hai, sirf pehle 160 characters kaafi hain.
+    folded, index_map = _fold_with_map(content[:160])
     tokens = [(m.group(0), m.start(), m.end())
               for m in re.finditer(r"[^\W_]+(?:'[^\W_]+)?", folded,
                                    flags=re.UNICODE)]
@@ -918,6 +954,9 @@ def _bare_command_text(rest: str, *, allow_list_commands: bool = True):
     elif name in ("kick", "ban", "mute", "unmute"):
         if args and not re.match(r"(?:<@!?\d+>|\d+)(?:\s+\S.*)?$",
                                  args, re.S):
+            return None
+    elif name == "vol":
+        if args and not re.fullmatch(r"(?:mute|full|1[0-5]|[1-9])", args, re.I):
             return None
     elif name in ("skip", "pause", "resume", "stop", "queue", "leave",
                   "ping", "help", "forgetme", "aiforget", "lock",
@@ -1031,16 +1070,26 @@ async def ai_reply(message: discord.Message, user_text: str):
     _ai_last[scope] = now
     is_dm = message.guild is None
     async with _ai_locks[scope]:
+        # Typing indicator background mein: us ki API call AI request
+        # ko rok kar reply late na kare.
+        async def _typing():
+            try:
+                async with message.channel.typing():
+                    await asyncio.sleep(120)
+            except Exception:  # noqa: BLE001
+                pass
+        _typing_task = asyncio.ensure_future(_typing())
         try:
-            async with message.channel.typing():
-                answer = await ask_openai(_ai_history(scope, is_dm), user_text[:4000],
-                                          tone_system_prompt(message))
+            answer = await ask_openai(_ai_history(scope, is_dm), user_text[:4000],
+                                      tone_system_prompt(message))
             _ai_add(scope, uid, user_text[:4000], answer, is_dm,
                     str(getattr(message.author, "display_name", "") or ""),
                     str(getattr(message.author, "name", "") or ""))
+            _typing_task.cancel()
             for chunk in _chunks(answer):
                 await _ai_send(message, chunk)
         except Exception as e:  # noqa: BLE001
+            _typing_task.cancel()
             print(f"AI reply error for {uid}: {type(e).__name__}: {e}", flush=True)
             if isinstance(e, OpenAIKeyExpiredError):
                 warning = ("⚠️ Warning: AI chat is unavailable right now. "
@@ -1076,6 +1125,9 @@ def _is_staff_role_name(name: str) -> bool:
     return any(word in normalized for word in STAFF_ROLE_WORDS)
 
 
+_staff_cache: dict = {}
+
+
 def is_staff(member) -> bool:
     """Staff = server owner, administrators, Manage Server / moderator
     permission holders, or Admin/CEO/Owner/Mic/Host roles
@@ -1083,13 +1135,27 @@ def is_staff(member) -> bool:
     can manage the server is not silently ignored by list commands)."""
     if not isinstance(member, discord.Member):
         return False
-    if member.guild and member.id == member.guild.owner_id:
-        return True
     perms = member.guild_permissions
-    if (perms.administrator or perms.manage_guild or perms.moderate_members
+    # Roles/permissions badlein to key badal jayegi; warna har message
+    # par fancy role naam NFKC se dobara check nahi honge.
+    cache_key = (member.guild.id if member.guild else 0, member.id,
+                 getattr(perms, "value", 0),
+                 tuple(getattr(r, "id", 0) for r in member.roles),
+                 bool(member.guild and member.id == member.guild.owner_id))
+    cached = _staff_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    if cache_key[-1]:
+        result = True
+    elif (perms.administrator or perms.manage_guild or perms.moderate_members
             or perms.kick_members or perms.ban_members):
-        return True
-    return any(_is_staff_role_name(role.name) for role in member.roles)
+        result = True
+    else:
+        result = any(_is_staff_role_name(role.name) for role in member.roles)
+    if len(_staff_cache) > 4096:
+        _staff_cache.clear()
+    _staff_cache[cache_key] = result
+    return result
 
 
 # ---------------- saved spam words ----------------
@@ -1630,6 +1696,12 @@ async def spamword_list(ctx):
 # ---------------- music ----------------
 queues: dict[int, deque] = defaultdict(deque)
 now_playing: dict[int, dict] = {}
+# Volume (Umair, 2026-12-18): !vol 1-15, !vol mute, !vol full.
+# Default full (15/15) hai taake purani awaz na badle; mute = 0.
+# Har guild ki apni setting, live song par foran asar, next songs par bhi.
+VOLUME_MAX = 15
+music_volumes: dict[int, int] = {}        # guild_id -> 0 (mute) .. 15 (full)
+_volume_sources: dict[int, object] = {}   # guild_id -> live PCMVolumeTransformer
 # Auto-leave (Umair rule): 5 minute tak voice channel mein koi user na ho
 # to verify karke warning message de kar bot khud leave kar dega.
 # User voice mein ho to bot leave NAHI karega, music idle ho tab bhi nahi.
@@ -1637,6 +1709,7 @@ VOICE_ALONE_SECONDS = max(5, _env_int("VOICE_ALONE_SECONDS", 300))
 music_text_channels: dict[int, int] = {}   # guild_id -> text channel id (warning ke liye)
 music_last_users: dict[int, int] = {}      # guild_id -> last music user id (warning mention)
 _voice_alone_since: dict[int, float] = {}
+_voice_auto_paused: set[int] = set()       # khali voice par bot ne khud pause kiya
 _voice_watch_tasks: dict[int, asyncio.Task] = {}
 _voice_leaving: set[int] = set()           # auto/manual leave chal raha hai
 _music_loop = None                         # _after thread se play_next schedule karne ke liye
@@ -1649,12 +1722,17 @@ MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 48)))
 MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 300)))  # 300x20ms = 6s
 MUSIC_PREBUFFER_PACKETS = max(0, min(MUSIC_BUFFER_PACKETS,
-                                     _env_int("MUSIC_PREBUFFER_PACKETS", 75)))  # 1.5s
+                                     _env_int("MUSIC_PREBUFFER_PACKETS", 35)))  # 0.7s: awaz jaldi, buffer peeche bharta rahega
 _music_starting: set[int] = set()          # guilds jahan song prebuffer ho raha hai
 _music_start_tasks: dict[int, asyncio.Task] = {}
-# Music fetch/download ek waqt mein ek hi: yt-dlp + download + probe ki CPU
-# burst chalti voice ko starve na kare (2-3 servers par bhi queue chalegi).
-_music_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="music-io")
+# Speed (Umair, 2026-12-18): network wala kaam (API/JioSaavn/oEmbed/
+# download) alag threads par parallel chalega, taake ek server ka song
+# dusre server ko wait na karaye. yt-dlp extraction phir bhi semaphore
+# se ek waqt mein ek hi hai (CPU + YouTube requests ki bheed nahi), aur
+# playback source/prebuffer apne threads par hai taake fetch na ruke.
+_music_io_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="music-io")
+_music_playback_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="music-play")
+_music_executor = _music_io_executor  # purana naam, compatibility ke liye
 # Crash/restart par reh gayi purani temp audio files saaf karo (6 ghante se purani).
 try:
     for _name in os.listdir(tempfile.gettempdir()):
@@ -1676,8 +1754,8 @@ except OSError:
 YTDL_OPTS = {"format": "bestaudio[abr<=96]/bestaudio/best", "noplaylist": True,
              "quiet": True, "default_search": "ytsearch1",
              "retries": 1,
-             "fragment_retries": 2, "extractor_retries": 0,
-             "socket_timeout": 20}
+             "fragment_retries": 1, "extractor_retries": 0,
+             "socket_timeout": 10}
 _MUSIC_SOURCE_ADDRESS = os.environ.get("MUSIC_SOURCE_ADDRESS", "").strip()
 if _MUSIC_SOURCE_ADDRESS:
     YTDL_OPTS["source_address"] = _MUSIC_SOURCE_ADDRESS
@@ -1694,53 +1772,127 @@ JIOSAAVN_API = "https://jiosaavn-api-privatecvc2.vercel.app/search/songs"
 
 
 def _jiosaavn_search(query: str) -> list:
-    url = JIOSAAVN_API + "?limit=30&query=" + urllib.parse.quote(query)
+    url = JIOSAAVN_API + "?limit=20&query=" + urllib.parse.quote(query)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=6) as resp:
         data = json.load(resp)
     return (data.get("data") or {}).get("results") or []
 
 
+def _jiosaavn_artist_text(result: dict) -> str:
+    parts = []
+    for key in ("primaryArtists", "featuredArtists"):
+        value = result.get(key, "")
+        if isinstance(value, list):
+            value = " ".join(
+                str(a.get("name", a)) if isinstance(a, dict) else str(a)
+                for a in value)
+        if value:
+            parts.append(str(value))
+    return ", ".join(parts)
+
+
+def _safe_jiosaavn_search(query: str) -> list:
+    try:
+        return _jiosaavn_search(query)
+    except Exception:  # noqa: BLE001 - ek variant fail, baqi chalenge
+        return []
+
+
 def _fetch_jiosaavn(query: str) -> dict:
-    clean = re.sub(r"\bby\b", " ", query, flags=re.I).strip()
-    variant = (clean.lower().replace("sakoon", "sukoon")
-               .replace("rajveer", "rajvir"))
-    results, seen = [], set()
-    for q in dict.fromkeys([clean, variant]):
-        for r in _jiosaavn_search(q):
-            if r.get("id") not in seen and r.get("downloadUrl"):
-                seen.add(r.get("id"))
-                results.append(r)
-    if not results:
-        raise RuntimeError("no JioSaavn results")
-    toks = [t for t in re.findall(r"[a-z0-9]+", clean.lower()) if t != "by"]
+    # JioSaavn search kabhi poori "title artist" query par 0 result
+    # deti hai halanke song wahan hota hai (2026-12-18: "xyz by real
+    # boss" -> 0, song JioSaavn par hai lekin search index mein nahi
+    # aaya). Is liye "title by artist" / "title | artist" ko alag
+    # karke title-only aur artist-only search bhi pool mein aati hai,
+    # lekin match gate sakht hai: title ke lafz result ke title mein
+    # aur artist ke lafz result ke artist mein honay chahiye, warna
+    # ghalat song (dusra "XYZ") chal jayega. Gate pass na ho to
+    # caller SoundCloud par jayega, ghalat song nahi chalega.
+    raw = re.sub(r"\s+", " ", str(query or "")).strip()
+    title_part = artist_part = ""
+    by_split = re.split(r"\s+by\s+", raw, maxsplit=1, flags=re.I)
+    if len(by_split) == 2 and by_split[0].strip() and by_split[1].strip():
+        title_part, artist_part = by_split[0].strip(), by_split[1].strip()
+    elif "|" in raw:
+        segments = [s.strip() for s in raw.split("|") if s.strip()]
+        if len(segments) >= 2:
+            title_part, artist_part = segments[0], segments[1]
+    clean = re.sub(r"\s+", " ",
+                   re.sub(r"\bby\b", " ", raw, flags=re.I)
+                   .replace("|", " ")).strip()
+    variant = " ".join(_MUSIC_ALIASES.get(w, w)
+                       for w in _norm_music_text(clean).split())
+    queries = [clean]
+    if variant and variant != clean.lower():
+        queries.append(variant)
+    if title_part and artist_part:
+        queries.extend([title_part, artist_part])
+    queries = list(dict.fromkeys(q.lower() for q in queries if q))[:4]
 
-    def norm(x: str) -> str:
-        return x.lower().replace("sukoon", "sakoon").replace("rajvir", "rajveer")
+    q_tokens = _music_tokens(clean)
+    title_tokens = _music_tokens(title_part)
+    artist_tokens = _music_tokens(artist_part)
 
-    def score(r) -> float:
-        _artist = r.get("primaryArtists", "")
-        if isinstance(_artist, list):
-            _artist = " ".join(str(a.get("name", a)) if isinstance(a, dict) else str(a)
-                               for a in _artist)
-        title, artist = norm(str(r.get("name", ""))), norm(str(_artist))
-        sc = 0.0
-        for t in toks:
-            if re.search(r"\b" + re.escape(t) + r"\b", title):
-                sc += 10
-            if re.search(r"\b" + re.escape(t) + r"\b", artist):
-                sc += 12
-        if title.strip() in toks:
+    def analyze(r):
+        title = _norm_music_text(r.get("name", ""))
+        artist = _norm_music_text(_jiosaavn_artist_text(r))
+        title_words, artist_words = set(title.split()), set(artist.split())
+        if title_tokens and artist_tokens:
+            title_hits = sum(t in title_words for t in title_tokens)
+            artist_hits = sum(t in artist_words or t in title_words
+                              for t in artist_tokens)
+            need_title = (len(title_tokens) if len(title_tokens) <= 2
+                          else len(title_tokens) - 1)
+            need_artist = (len(artist_tokens) if len(artist_tokens) <= 2
+                           else len(artist_tokens) - 1)
+            ok = title_hits >= need_title and artist_hits >= need_artist
+        elif q_tokens:
+            title_hits = sum(t in title_words for t in q_tokens)
+            combined = sum(t in title_words or t in artist_words
+                           for t in q_tokens)
+            need = max(1, -(-2 * len(q_tokens) // 3))  # ceil(2/3)
+            ok = title_hits >= 1 and combined >= need
+            artist_hits = sum(t in artist_words for t in q_tokens)
+        else:
+            return False, 0.0
+        sc = title_hits * 10 + artist_hits * 12
+        if title and title in (q_tokens + title_tokens):
             sc += 25
-        sc -= max(0, len(title.split()) - 2) * 3
+        sc -= max(0, len(title_words) - 2) * 3
+        bad = _BAD_VERSION_WORDS.intersection(title_words) - set(q_tokens)
+        sc -= 15 * len(bad)
         try:
             import math
             sc += min(math.log10(int(r.get("playCount") or 1)), 7)
         except Exception:  # noqa: BLE001
             pass
-        return sc
+        return ok, sc
 
-    best = max(results, key=score)
+    results, seen, analyzed = [], set(), {}
+
+    def add_results(found):
+        for r in found or []:
+            if r.get("id") not in seen and r.get("downloadUrl"):
+                seen.add(r.get("id"))
+                results.append(r)
+                analyzed[id(r)] = analyze(r)
+
+    def has_match():
+        return any(analyzed[id(r)][0] for r in results)
+
+    # Pehli query akeli: sahi match mil gaya to baqi searches ki
+    # zaroorat nahi (quota/speed). Na mile to baqi variants parallel.
+    add_results(_jiosaavn_search(queries[0]))
+    if not has_match() and len(queries) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(queries) - 1)) as pool:
+            for found in pool.map(
+                    lambda q: _safe_jiosaavn_search(q), queries[1:]):
+                add_results(found)
+    passing = [(analyzed[id(r)][1], r) for r in results if analyzed[id(r)][0]]
+    if not passing:
+        raise RuntimeError("no matching JioSaavn results")
+    best = max(passing, key=lambda pair: pair[0])[1]
     raw_urls = best.get("downloadUrl") or []
     if isinstance(raw_urls, dict):
         raw_urls = [raw_urls]
@@ -1790,17 +1942,34 @@ def _music_tokens(value) -> list:
 # cooldown ke dauran YouTube try hi nahi hoga, direct JioSaavn chalega.
 # Same song ki duplicate requests ek hi extraction share karti hain,
 # search result cache hota hai, aur extraction ek waqt mein limited hai.
-MUSIC_SEARCH_CACHE_TTL = max(0, _env_int("MUSIC_SEARCH_CACHE_TTL_SECONDS", 900))
-MUSIC_SEARCH_CACHE_MAX = max(1, _env_int("MUSIC_SEARCH_CACHE_MAX", 100))
+MUSIC_SEARCH_CACHE_TTL = max(0, _env_int("MUSIC_SEARCH_CACHE_TTL_SECONDS", 1800))
+MUSIC_SEARCH_CACHE_MAX = max(1, _env_int("MUSIC_SEARCH_CACHE_MAX", 200))
 YOUTUBE_VERIFICATION_THRESHOLD = max(
-    1, _env_int("YOUTUBE_VERIFICATION_THRESHOLD", 2))
+    1, _env_int("YOUTUBE_VERIFICATION_THRESHOLD", 1))  # pehli verification par hi cooldown: agle songs direct JioSaavn, wait nahi
 YOUTUBE_COOLDOWN_SECONDS = max(
-    0, _env_int("YOUTUBE_COOLDOWN_SECONDS", 900))  # default 15 minute
+    0, _env_int("YOUTUBE_COOLDOWN_SECONDS", 300))  # default 5 minute
+# Optional YouTube Data API v3 search (Umair, 2026-12-18): key env mein
+# ho to song search official API se hogi (yt-dlp ki search requests kam,
+# title/channel/duration/views se ranking behtar). API audio stream
+# NAHI deti: winner ka audio phir bhi yt-dlp se aayega, aur wahan
+# bot-verification aaye to pehle jaisa cooldown + JioSaavn chalega
+# (exact title ke sath). Key na ho ya API fail ho (quota/key/network)
+# to purana yt-dlp ytsearch hi chalega. Key kabhi log/print nahi hoti.
+YOUTUBE_API_KEY = (os.environ.get("YOUTUBE_API_KEY")
+                   or os.environ.get("YOUTUBE_DATA_API_KEY") or "").strip()
+YOUTUBE_API_SEARCH = os.environ.get("YOUTUBE_API_SEARCH", "1").strip() != "0"
+# Fast path (Umair, 2026-12-18): API key ho to YouTube sirf data
+# (exact title) ke liye, song seedha JioSaavn se. YouTube audio try
+# karne mein host par bot-verification ka wait lagta tha. JioSaavn par
+# na mile to phir YouTube audio, phir SoundCloud (koi song miss nahi).
+YOUTUBE_API_FAST_JIOSAAVN = os.environ.get(
+    "YOUTUBE_API_FAST_JIOSAAVN", "1").strip() != "0"
 MUSIC_EXTRACTION_CONCURRENCY = max(
     1, min(4, _env_int("MUSIC_EXTRACTION_CONCURRENCY", 1)))
 _music_search_cache: OrderedDict = OrderedDict()  # key -> (expiry, track)
 _music_cache_lock = threading.Lock()
 _music_inflight: dict = {}                        # key -> asyncio.Task
+_music_negative_cache: dict = {}                  # key -> (expiry, error)
 _youtube_state_lock = threading.Lock()
 _youtube_verification_failures = 0
 _youtube_cooldown_until = 0.0
@@ -1847,11 +2016,19 @@ def _is_youtube_block_error(err) -> bool:
             or _is_youtube_rate_limit_error(err))
 
 
-def _youtube_block_error(err):
-    """Error ko sahi type mein badlo: 429 alag, verification alag."""
+def _youtube_block_error(err, fallback_query=None):
+    """Error ko sahi type mein badlo: 429 alag, verification alag.
+
+    fallback_query: search se mila exact song title (agar ho), taake
+    caller JioSaavn par user ki query ke bajaye exact title dhoondhe.
+    """
     if _is_youtube_rate_limit_error(err):
-        return YouTubeRateLimitError(str(err))
-    return YouTubeVerificationError(str(err))
+        wrapped = YouTubeRateLimitError(str(err))
+    else:
+        wrapped = YouTubeVerificationError(str(err))
+    wrapped.fallback_query = (str(fallback_query).strip()
+                              if fallback_query else None)
+    return wrapped
 
 
 def _youtube_cooldown_remaining(now=None) -> float:
@@ -2048,6 +2225,119 @@ def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
         pass
     return score
 
+# --- Optional YouTube Data API v3 search ----------------------------------
+# Sirf search/metadata: search.list (100 quota units) + videos.list
+# (1 unit, duration/views ranking ke liye). Default free quota
+# 10,000 units/day hai, yani takreeban 100 API searches/day; upar se
+# music cache (15 minute) same song ki repeat search rokta hai.
+# Audio is se nahi milta, is liye ye bot-verification ka bypass nahi hai.
+YOUTUBE_DATA_API = "https://www.googleapis.com/youtube/v3"
+
+
+def _youtube_api_key() -> str:
+    if not YOUTUBE_API_SEARCH:
+        return ""
+    return str(YOUTUBE_API_KEY or "").strip()
+
+
+def _sanitize_youtube_api_error(err) -> str:
+    """Error text se API key hamesha hatao, log mein kabhi na jaye."""
+    text = str(err or "")
+    key = str(YOUTUBE_API_KEY or "").strip()
+    if key:
+        text = text.replace(key, "***")
+    return re.sub(r"([?&]key=)[^&\s]+", r"\1***", text)
+
+
+def _youtube_api_get(path: str, params: dict) -> dict:
+    query = urllib.parse.urlencode({**params, "key": _youtube_api_key()})
+    req = urllib.request.Request(
+        f"{YOUTUBE_DATA_API}/{path}?{query}",
+        headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            payload = json.loads(e.read().decode("utf-8", "replace"))
+            error = payload.get("error") or {}
+            reasons = [str(x.get("reason") or "")
+                       for x in error.get("errors") or [] if isinstance(x, dict)]
+            detail = " ".join(x for x in reasons if x) or str(
+                error.get("message") or "")
+        except Exception:  # noqa: BLE001
+            detail = ""
+        raise RuntimeError(_sanitize_youtube_api_error(
+            f"YouTube Data API HTTP {e.code} {detail}".strip())) from None
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(_sanitize_youtube_api_error(
+            f"YouTube Data API request failed: {e}")) from None
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(_sanitize_youtube_api_error(
+            f"YouTube Data API error: {data['error']}"))
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_iso8601_duration(value) -> float:
+    match = re.fullmatch(
+        r"P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?",
+        str(value or "").strip())
+    if not match:
+        return 0.0
+    days, hours, minutes, seconds = (
+        float(x or 0) for x in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _youtube_data_api_search(variant: str) -> list:
+    """Ek variant ki API search; entries yt-dlp flat entries jaisi shape mein."""
+    data = _youtube_api_get("search", {
+        "part": "snippet", "type": "video", "maxResults": 8,
+        "q": variant,
+    })
+    entries = []
+    for item in data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        video_id = str((item.get("id") or {}).get("videoId") or "").strip()
+        snippet = item.get("snippet") or {}
+        if not video_id or snippet.get("liveBroadcastContent") not in (None, "none"):
+            continue
+        channel = html.unescape(str(snippet.get("channelTitle") or ""))
+        entries.append({
+            "id": video_id,
+            "title": html.unescape(str(snippet.get("title") or "")),
+            "channel": channel, "uploader": channel,
+            "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+            "ie_key": "Youtube",
+        })
+    if entries:
+        # Duration/views ranking ko behtar karte hain (Shorts/compilation
+        # neeche). Ye call fail ho jaye to search results phir bhi chalenge.
+        try:
+            details = _youtube_api_get("videos", {
+                "part": "contentDetails,statistics",
+                "id": ",".join(e["id"] for e in entries),
+            })
+            by_id = {str(x.get("id")): x for x in details.get("items") or []
+                     if isinstance(x, dict)}
+            for entry in entries:
+                extra = by_id.get(entry["id"]) or {}
+                entry["duration"] = _parse_iso8601_duration(
+                    (extra.get("contentDetails") or {}).get("duration"))
+                try:
+                    entry["view_count"] = int(
+                        (extra.get("statistics") or {}).get("viewCount") or 0)
+                except (TypeError, ValueError):
+                    entry["view_count"] = 0
+        except Exception as e:  # noqa: BLE001
+            print(f"YouTube Data API details failed "
+                  f"({_sanitize_youtube_api_error(e)}); "
+                  f"ranking without duration/views", flush=True)
+    return entries
+
+
 def _track_from_info(info: dict, query: str) -> dict:
     url = info.get("url")
     if not url:
@@ -2061,7 +2351,11 @@ def _track_from_info(info: dict, query: str) -> dict:
             "http_headers": info.get("http_headers") or {}}
 
 def _fetch_youtube_exact(query: str) -> dict:
-    """Search YouTube (no API key), rank 10 results, return exact best."""
+    """Search YouTube, rank 10 results, return exact best.
+
+    YOUTUBE_API_KEY ho to search official Data API se (audio phir bhi
+    yt-dlp se); key na ho ya API fail ho to purani yt-dlp ytsearch.
+    """
     variants = [query]
     normalized = " ".join(_MUSIC_ALIASES.get(w, w)
                           for w in _norm_music_text(query).split())
@@ -2069,7 +2363,28 @@ def _fetch_youtube_exact(query: str) -> dict:
         variants.append(normalized)
     entries, seen = [], set()
     last_err = None
-    for variant in variants:
+    if _youtube_api_key():
+        for variant in variants:
+            try:
+                api_entries = _youtube_data_api_search(variant)
+            except Exception as e:  # noqa: BLE001
+                # Quota/key/network: dusra variant quota zaya karega,
+                # seedha purani yt-dlp search par jao.
+                print(f"YouTube Data API search failed "
+                      f"({_sanitize_youtube_api_error(e)}); "
+                      f"using yt-dlp search", flush=True)
+                entries = []
+                break
+            for entry in api_entries:
+                if entry.get("id") in seen:
+                    continue
+                seen.add(entry.get("id"))
+                entries.append(entry)
+            if entries:
+                print(f"YouTube Data API search {query!r} -> "
+                      f"{len(entries)} results", flush=True)
+                break
+    for variant in variants if not entries else []:
         try:
             # Flat search first: rank metadata fast, extract only the winner.
             flat_opts = {**YTDL_OPTS, "extract_flat": "in_playlist"}
@@ -2096,6 +2411,10 @@ def _fetch_youtube_exact(query: str) -> dict:
     ranked = sorted(enumerate(entries),
                     key=lambda pair: _score_youtube_entry(query, pair[1], pair[0]),
                     reverse=True)
+    # Audio na mile/block ho to caller isi exact title se JioSaavn
+    # dhoondhega (user ki adhoori query se behtar match).
+    fallback_query = _jiosaavn_query_from_youtube_title(
+        ranked[0][1].get("title")) or None
     # Extract ranked candidates until one gives playable audio.
     for rank, candidate in ranked[:3]:
         target = candidate.get("webpage_url") or candidate.get("url") or candidate.get("id")
@@ -2109,55 +2428,329 @@ def _fetch_youtube_exact(query: str) -> dict:
         except Exception as e:  # noqa: BLE001
             if _is_youtube_block_error(e):
                 # Verification/429: baqi candidates bhi try nahi honge.
-                raise _youtube_block_error(e) from e
+                raise _youtube_block_error(
+                    e, fallback_query=fallback_query) from e
             last_err = e
             continue
         print(f"YouTube exact search {query!r} -> {track.get('title')!r} "
               f"score={_score_youtube_entry(query, candidate, rank):.1f}", flush=True)
         return track
-    raise RuntimeError(f"no playable YouTube results: {last_err}")
+    failed = RuntimeError(f"no playable YouTube results: {last_err}")
+    failed.fallback_query = fallback_query
+    raise failed
+
+def _youtube_api_metadata(query: str):
+    """API search se exact title + winner link, audio try kiye baghair.
+
+    Fast path ke liye: title se JioSaavn seedha chalega. Key na ho ya
+    result na mile to None; API fail ho to exception (caller purane
+    yt-dlp search par jayega)."""
+    if not _youtube_api_key():
+        return None
+    variants = [query]
+    normalized = " ".join(_MUSIC_ALIASES.get(w, w)
+                          for w in _norm_music_text(query).split())
+    if normalized and normalized != query.lower():
+        variants.append(normalized)
+    entries, seen = [], set()
+    for variant in variants:
+        for entry in _youtube_data_api_search(variant):
+            if entry.get("id") not in seen:
+                seen.add(entry.get("id"))
+                entries.append(entry)
+        if entries:
+            break
+    if not entries:
+        return None
+    ranked = sorted(enumerate(entries),
+                    key=lambda pair: _score_youtube_entry(query, pair[1], pair[0]),
+                    reverse=True)
+    winner = ranked[0][1]
+    return {
+        "title": winner.get("title") or "",
+        "fallback_query": _jiosaavn_query_from_youtube_title(
+            winner.get("title")) or query,
+        "target": winner.get("webpage_url")
+                  or f"https://www.youtube.com/watch?v={winner.get('id')}",
+    }
+
+
+def _fetch_youtube_candidate(target: str, query: str, fallback_query=None):
+    """Ek tay video ka audio; block par fallback title sath jayega."""
+    try:
+        info = _ytdlp_extract(target, YTDL_OPTS)
+        return _track_from_info(info, query)
+    except Exception as e:  # noqa: BLE001
+        if _is_youtube_block_error(e):
+            raise _youtube_block_error(
+                e, fallback_query=fallback_query) from e
+        raise
+
 
 def _fetch_with_ytdlp(target: str):
     return _ytdlp_extract(target, YTDL_OPTS)
+
+
+def _fetch_soundcloud(query: str) -> dict:
+    """SoundCloud fallback: pehla result DRM/unavailable ho to agla.
+
+    2026-12-18: "xyz by real boss" ka pehla SoundCloud result exact
+    song tha lekin DRM protected, purana scsearch1 wahi ruk kar
+    "Song Not Found" de deta tha halanke dusra result wahi song
+    playable tha. Ab 10 results rank hote hain aur top 5 ek ek
+    karke try hote hain; jo extract fail ho (DRM waghera) skip.
+    Match gate: query ke kam az kam aadhe lafz title/uploader mein
+    hon, warna bilkul alag song nahi chalega.
+    """
+    flat_opts = {**YTDL_OPTS, "extract_flat": True}
+    info = _ytdlp_extract(f"scsearch10:{query}", flat_opts)
+    entries = [e for e in (info or {}).get("entries") or [] if e]
+    if not entries:
+        raise RuntimeError("no SoundCloud results")
+    q_tokens = _music_tokens(query)
+    ranked = sorted(
+        enumerate(entries),
+        key=lambda pair: _score_youtube_entry(query, pair[1], pair[0]),
+        reverse=True)
+    last_err = None
+    for _rank, candidate in ranked[:5]:
+        words = set(_norm_music_text(
+            f"{candidate.get('title', '')} "
+            f"{candidate.get('uploader', '')}").split())
+        if q_tokens and sum(t in words for t in q_tokens) * 2 < len(q_tokens):
+            continue
+        target = (candidate.get("webpage_url") or candidate.get("url"))
+        if not target:
+            continue
+        try:
+            full = _ytdlp_extract(target, YTDL_OPTS)
+            track = _track_from_info(full, query)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            print(f"SoundCloud candidate "
+                  f"{candidate.get('title')!r} failed ({e}); "
+                  f"trying next", flush=True)
+            continue
+        print(f"SoundCloud fallback {query!r} -> "
+              f"{track.get('title')!r}", flush=True)
+        return track
+    raise RuntimeError(f"no playable SoundCloud results: {last_err}")
+
+
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _youtube_video_id(url: str):
+    """YouTube link se video ID nikalo, playlist/radio link se bhi.
+
+    Forms: watch?v=ID, youtu.be/ID, shorts/ID, live/ID, embed/ID,
+    aur playlist?list=RD<ID> (radio/mix link, ID list ke andar hota
+    hai). Sirf playlist (list=PL...) mein koi ek song tay nahi, is
+    liye wahan None milega.
+    """
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:  # noqa: BLE001
+        return None
+    host = (parsed.netloc or "").lower().split("@")[-1].split(":")[0]
+    if host not in ("youtube.com", "www.youtube.com", "m.youtube.com",
+                    "music.youtube.com", "youtu.be", "www.youtu.be",
+                    "youtube-nocookie.com", "www.youtube-nocookie.com"):
+        return None
+    params = urllib.parse.parse_qs(parsed.query)
+    candidates = []
+    if host.endswith("youtu.be"):
+        candidates.append(parsed.path.strip("/").split("/")[0])
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+        candidates.append(parts[1])
+    candidates.extend(params.get("v") or [])
+    for list_id in params.get("list") or []:
+        # RD = radio/mix jo ek video se shuru hota hai: RD + video ID.
+        if list_id.startswith("RD") and len(list_id) > 2:
+            candidates.append(list_id[2:13])
+    for candidate in candidates:
+        candidate = urllib.parse.unquote(str(candidate or "")).strip()
+        if _YOUTUBE_VIDEO_ID_RE.match(candidate):
+            return candidate
+    return None
+
+
+def _youtube_oembed_title(video_id: str) -> str:
+    """Video ka title YouTube ke official oEmbed se lo (koi key nahi).
+
+    Ye sirf title hai taake song JioSaavn par naam se dhoondha ja
+    sake; YouTube audio/download is se nahi milta, bot-check bypass
+    nahi hota.
+    """
+    watch = f"https://www.youtube.com/watch?v={video_id}"
+    url = ("https://www.youtube.com/oembed?format=json&url="
+           + urllib.parse.quote(watch, safe=""))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        data = json.load(resp)
+    title = str(data.get("title") or "").strip()
+    if not title:
+        raise RuntimeError("no oEmbed title")
+    return title
+
+
+def _jiosaavn_query_from_youtube_title(title: str) -> str:
+    # Bracket wala hissa (FEMALE VOICE), [Official Video] waghera hatao,
+    # baqi title hi search query hai.
+    query = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or ""))
+    query = re.sub(r"\s+", " ", query).strip(" -|")
+    return query
+
+
+def _fetch_jiosaavn_for_youtube_url(url: str) -> dict:
+    """YouTube link ka song title se JioSaavn par dhoondh kar chalao."""
+    video_id = _youtube_video_id(url)
+    if not video_id:
+        raise RuntimeError("no video id in YouTube link")
+    title = _youtube_oembed_title(video_id)
+    query = _jiosaavn_query_from_youtube_title(title)
+    if not query:
+        raise RuntimeError("empty song title from YouTube link")
+    print(f"YouTube link title {title!r}; JioSaavn search {query!r}",
+          flush=True)
+    return _fetch_jiosaavn(query)
 
 
 async def _fetch_track_uncached(query: str) -> dict:
     loop = asyncio.get_running_loop()
     if query.startswith(("http://", "https://")):
         # Explicit link user ne khud diya hai: ek hi try, retry nahi.
-        # Verification/429 aaye to cooldown note hoga taake aane wali
-        # search requests direct JioSaavn jayen; link ka song JioSaavn
-        # par naam se dhoondhna mumkin nahi, is liye error wapas jayega.
-        # Sirf YouTube link par: kisi aur site ka 429 YouTube cooldown
-        # nahi lagaye ga.
+        # Verification/429 aaye to cooldown note hoga, aur link ka song
+        # title se JioSaavn par dhoondha jayega (playlist/radio link
+        # mein bhi video ID hota hai, wahan se title mil jata hai).
+        # Cooldown chal raha ho to YouTube try hi nahi hoga, seedha
+        # title -> JioSaavn. Sirf YouTube link par: kisi aur site ka
+        # 429 YouTube cooldown nahi lagaye ga.
         is_youtube_link = "youtube." in query or "youtu.be" in query
+        video_id = _youtube_video_id(query) if is_youtube_link else None
+        if video_id and (_youtube_cooldown_remaining() > 0
+                         or (YOUTUBE_API_FAST_JIOSAAVN and _youtube_api_key())):
+            # Fast: link ka title le kar seedha JioSaavn. YouTube audio
+            # ki bot-verification ka wait hi nahi. JioSaavn par na mile
+            # to neeche YouTube audio phir bhi try hoga.
+            print("YouTube link title se direct JioSaavn for "
+                  f"{query!r}", flush=True)
+            try:
+                return await loop.run_in_executor(
+                    _music_io_executor, _fetch_jiosaavn_for_youtube_url, query)
+            except Exception as js_err:  # noqa: BLE001
+                print(f"JioSaavn link fast path failed ({js_err}); "
+                      f"trying YouTube audio", flush=True)
+                if _youtube_cooldown_remaining() > 0:
+                    raise
+        # Playlist/radio link ko usi ek video par rakho jis se wo
+        # shuru hota hai; poori playlist queue nahi hogi.
+        target = (f"https://www.youtube.com/watch?v={video_id}"
+                  if video_id else query)
         try:
             info = await loop.run_in_executor(
-                _music_executor, _run_limited_extraction,
-                _fetch_with_ytdlp, query)
+                _music_io_executor, _run_limited_extraction,
+                _fetch_with_ytdlp, target)
         except Exception as e:  # noqa: BLE001
             if is_youtube_link and _is_youtube_block_error(e):
                 _record_youtube_verification_failure(
                     immediate=_is_youtube_rate_limit_error(e))
+                if video_id:
+                    print(f"YouTube link blocked ({e}); title se "
+                          "JioSaavn fallback", flush=True)
+                    try:
+                        return await loop.run_in_executor(
+                            _music_io_executor,
+                            _fetch_jiosaavn_for_youtube_url, query)
+                    except Exception as js_err:  # noqa: BLE001
+                        print(f"JioSaavn link fallback failed "
+                              f"({js_err})", flush=True)
                 raise _youtube_block_error(e) from e
             raise
         if is_youtube_link:
             _record_youtube_success()
     else:
+        jiosaavn_query = query
         cooldown = _youtube_cooldown_remaining()
         if cooldown > 0:
             print(f"YouTube cooldown active ({cooldown:.0f}s left); "
                   f"direct JioSaavn for {query!r}", flush=True)
-        else:
-            try:  # YouTube exact search first: exact title/artist ranking
+        elif YOUTUBE_API_FAST_JIOSAAVN and _youtube_api_key():
+            # FAST PATH: YouTube API sirf exact naam ke liye, song
+            # seedha JioSaavn se. Host par YouTube audio bot-check mein
+            # seconds zaya karta tha; wo wait ab hai hi nahi.
+            # API metadata aur asal query ki JioSaavn search parallel:
+            # dono ka wait jama nahi hoga, jo lambi hai utna hi lagega.
+            metadata, js_track = await asyncio.gather(
+                loop.run_in_executor(
+                    _music_io_executor, _youtube_api_metadata, query),
+                loop.run_in_executor(
+                    _music_io_executor, _fetch_jiosaavn, query),
+                return_exceptions=True)
+            if isinstance(metadata, Exception):
+                print(f"YouTube Data API metadata failed "
+                      f"({_sanitize_youtube_api_error(metadata)}); "
+                      f"using yt-dlp search", flush=True)
+                metadata = None
+            if metadata:
+                jiosaavn_query = metadata["fallback_query"]
+                print(f"YouTube API title {metadata['title']!r}; "
+                      f"direct JioSaavn {jiosaavn_query!r}", flush=True)
+                if not isinstance(js_track, Exception):
+                    # Asal query wala song exact title se match kare to
+                    # wahi chalao, dusri JioSaavn search ki zaroorat nahi.
+                    want = set(_music_tokens(jiosaavn_query))
+                    got = set(_norm_music_text(
+                        js_track.get("title", "")).split())
+                    if want and len(want & got) >= max(1, len(want) - 1):
+                        return js_track
+                if _norm_music_text(jiosaavn_query) != _norm_music_text(query):
+                    try:
+                        return await loop.run_in_executor(
+                            _music_io_executor, _fetch_jiosaavn,
+                            jiosaavn_query)
+                    except Exception as js_err:  # noqa: BLE001
+                        print(f"JioSaavn fast path failed for "
+                              f"{jiosaavn_query!r} ({js_err})", flush=True)
+                if not isinstance(js_track, Exception):
+                    # Exact title wala na mila, asal query wala match
+                    # gate pass kar chuka hai: wahi chalao.
+                    return js_track
+                # JioSaavn par nahi mila: ab YouTube audio try karo,
+                # phir SoundCloud. Koi song miss nahi hoga.
+                try:
+                    track = await loop.run_in_executor(
+                        _music_io_executor, _run_limited_extraction,
+                        lambda t: _fetch_youtube_candidate(
+                            t, query, jiosaavn_query),
+                        metadata["target"])
+                    _record_youtube_success()
+                    return track
+                except YouTubeVerificationError as yt_err:
+                    rate_limited = isinstance(yt_err, YouTubeRateLimitError)
+                    _record_youtube_verification_failure(
+                        immediate=rate_limited)
+                    print(f"YouTube audio blocked ({yt_err}); "
+                          f"trying SoundCloud", flush=True)
+                except Exception as yt_err:  # noqa: BLE001
+                    print(f"YouTube audio failed ({yt_err}); "
+                          f"trying SoundCloud", flush=True)
+                return await loop.run_in_executor(
+                    _music_io_executor, _run_limited_extraction,
+                    _fetch_soundcloud, query)
+            if not isinstance(js_track, Exception):
+                return js_track
+            # Metadata na mile to purana exact-search rasta neeche hai.
+            try:
                 track = await loop.run_in_executor(
-                    _music_executor, _run_limited_extraction,
+                    _music_io_executor, _run_limited_extraction,
                     _fetch_youtube_exact, query)
                 _record_youtube_success()
                 return track
             except YouTubeVerificationError as yt_err:
-                # Retries yahin band: seedha JioSaavn. Repeated
-                # verification par cooldown, 429 par foran cooldown.
+                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
+                                  or query)
                 rate_limited = isinstance(yt_err, YouTubeRateLimitError)
                 remaining = _record_youtube_verification_failure(
                     immediate=rate_limited)
@@ -2167,15 +2760,54 @@ async def _fetch_track_uncached(query: str) -> dict:
                       + (f"; YouTube cooldown {remaining:.0f}s"
                          if remaining > 0 else ""), flush=True)
             except Exception as yt_err:  # noqa: BLE001
+                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
+                                  or query)
+                print(f"YouTube exact fetch failed ({yt_err}); "
+                      f"trying JioSaavn", flush=True)
+        else:
+            try:  # YouTube exact search first: exact title/artist ranking
+                track = await loop.run_in_executor(
+                    _music_io_executor, _run_limited_extraction,
+                    _fetch_youtube_exact, query)
+                _record_youtube_success()
+                return track
+            except YouTubeVerificationError as yt_err:
+                # Retries yahin band: seedha JioSaavn. Repeated
+                # verification par cooldown, 429 par foran cooldown.
+                # Search se exact title mila ho to JioSaavn usi se.
+                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
+                                  or query)
+                rate_limited = isinstance(yt_err, YouTubeRateLimitError)
+                remaining = _record_youtube_verification_failure(
+                    immediate=rate_limited)
+                print(f"YouTube {'rate limit 429' if rate_limited else 'bot verification'} "
+                      f"({yt_err}); stopping YouTube retries, "
+                      f"trying JioSaavn"
+                      + (f"; YouTube cooldown {remaining:.0f}s"
+                         if remaining > 0 else ""), flush=True)
+            except Exception as yt_err:  # noqa: BLE001
+                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
+                                  or query)
                 print(f"YouTube exact fetch failed ({yt_err}); "
                       f"trying JioSaavn", flush=True)
         try:
-            return await loop.run_in_executor(_music_executor, _fetch_jiosaavn, query)
+            return await loop.run_in_executor(
+                _music_io_executor, _fetch_jiosaavn, jiosaavn_query)
         except Exception as js_err:  # noqa: BLE001
-            print(f"JioSaavn fetch failed ({js_err}); trying SoundCloud", flush=True)
-        info = await loop.run_in_executor(
-            _music_executor, _run_limited_extraction,
-            _fetch_with_ytdlp, f"scsearch1:{query}")
+            print(f"JioSaavn fetch failed ({js_err})", flush=True)
+            if jiosaavn_query != query:
+                # Exact title na mile to user ki asal query bhi try karo.
+                try:
+                    return await loop.run_in_executor(
+                        _music_io_executor, _fetch_jiosaavn, query)
+                except Exception as js_err2:  # noqa: BLE001
+                    print(f"JioSaavn query fetch failed ({js_err2}); "
+                          f"trying SoundCloud", flush=True)
+            else:
+                print("Trying SoundCloud", flush=True)
+        return await loop.run_in_executor(
+            _music_io_executor, _run_limited_extraction,
+            _fetch_soundcloud, query)
     if not info:
         raise RuntimeError("no track info")
     if "entries" in info:
@@ -2204,10 +2836,23 @@ async def fetch_track(query: str) -> dict:
     cached = _music_cache_get(key)
     if cached is not None:
         return cached
+    # Na mila hua song bar bar manga jaye to 30s tak wahi jawab foran:
+    # poori search chain dobara chal kar sab ko wait nahi karayegi.
+    negative = _music_negative_cache.get(key)
+    if negative and negative[0] > time.monotonic():
+        raise RuntimeError(negative[1])
     task = _music_inflight.get(key)
     if task is None:
         async def _fetch_and_cache() -> dict:
-            track = await _fetch_track_uncached(query)
+            try:
+                track = await _fetch_track_uncached(query)
+            except Exception as e:  # noqa: BLE001
+                _music_negative_cache[key] = (
+                    time.monotonic() + 30, str(e) or "song not found")
+                if len(_music_negative_cache) > 200:
+                    _music_negative_cache.clear()
+                raise
+            _music_negative_cache.pop(key, None)
             _music_cache_put(key, track)
             return track
         task = asyncio.ensure_future(_fetch_and_cache())
@@ -2231,6 +2876,50 @@ def _clear_queue_files(guild_id: int) -> None:
         _delete_track_file(queues[guild_id].popleft())
 
 
+def _download_track_file(track) -> str:
+    """Song file download + validate. Sirf tab jab stream fail ho jaye:
+    pehle poora download karne se song late bajta tha (Umair speed)."""
+    fd, path = tempfile.mkstemp(prefix="enigma-music-", suffix=".audio")
+    os.close(fd)
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        extra = track.get("http_headers")
+        if isinstance(extra, dict):
+            headers.update({str(k): str(v) for k, v in extra.items()})
+        req = urllib.request.Request(track["url"], headers=headers)
+        total = 0
+        deadline = time.monotonic() + 45
+        with urllib.request.urlopen(req, timeout=15) as resp, open(path, "wb") as f:
+            ctype = (resp.headers.get_content_type() or "").lower()
+            if "mpegurl" in ctype or "text/html" in ctype:
+                raise RuntimeError(f"not audio content-type: {ctype}")
+            while True:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("download timed out")
+                chunk = resp.read(131072)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError("download too large")
+                f.write(chunk)
+        probe = subprocess.run(
+            [_ffmpeg_exe(), "-v", "error", "-i", path,
+             "-t", "2", "-f", "null", "-"],
+            capture_output=True, timeout=15)
+        if probe.returncode != 0 or total == 0:
+            raise RuntimeError("downloaded file is not valid audio")
+        print(f"Downloaded fallback {track.get('title')!r}: {total} bytes",
+              flush=True)
+        return path
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+
+
 def _remember_music_channel(ctx) -> None:
     if getattr(ctx, "guild", None) and getattr(ctx, "channel", None):
         music_text_channels[ctx.guild.id] = ctx.channel.id
@@ -2247,11 +2936,44 @@ def _humans_in_voice(vc) -> list:
 
 
 
+def _sync_voice_auto_pause(guild, humans_present: bool | None = None) -> bool:
+    """Khali voice par playing song auto-pause, user wapas aaye to resume.
+
+    Sirf wahi pause resume hoga jo bot ne khali channel ki wajah se kiya
+    tha. User ne khud !pause kiya ho to join par song khud nahi chalega.
+    Har guild alag hai, is liye har server/channel par same rule chalega.
+    """
+    vc = getattr(guild, "voice_client", None)
+    if not vc or not vc.is_connected():
+        _voice_auto_paused.discard(guild.id)
+        return False
+    if humans_present is None:
+        humans_present = bool(_humans_in_voice(vc))
+    if humans_present:
+        _voice_alone_since.pop(guild.id, None)
+        if guild.id in _voice_auto_paused:
+            _voice_auto_paused.discard(guild.id)
+            if vc.is_paused():
+                vc.resume()
+                print(f"Voice auto-resumed guild={guild.id}", flush=True)
+                return True
+        return False
+    # Koi human nahi: 5-minute alone timer bhi yahin se shuru rakho.
+    _voice_alone_since.setdefault(guild.id, time.monotonic())
+    if vc.is_playing():
+        vc.pause()
+        _voice_auto_paused.add(guild.id)
+        print(f"Voice auto-paused guild={guild.id}", flush=True)
+        return True
+    return False
+
+
 def _cleanup_guild_voice_state(guild_id: int) -> None:
     """Unexpected disconnect: queue + current temp files saaf karo."""
     _clear_queue_files(guild_id)
     _delete_track_file(now_playing.pop(guild_id, None))
     _voice_alone_since.pop(guild_id, None)
+    _voice_auto_paused.discard(guild_id)
 
 
 async def _leave_voice(guild, reason: str) -> None:
@@ -2290,6 +3012,7 @@ async def _leave_voice(guild, reason: str) -> None:
     finally:
         _voice_leaving.discard(guild.id)
         _voice_alone_since.pop(guild.id, None)
+        _voice_auto_paused.discard(guild.id)
 
 
 async def _voice_watcher(guild_id: int) -> None:
@@ -2306,9 +3029,12 @@ async def _voice_watcher(guild_id: int) -> None:
                 return
             now = time.monotonic()
             if _humans_in_voice(vc):
-                # User voice mein hai: bot leave nahi karega.
-                _voice_alone_since.pop(guild_id, None)
+                # User voice mein hai: auto-pause resume, leave timer reset.
+                _sync_voice_auto_pause(guild, humans_present=True)
                 continue
+            # Backup sync: koi voice event miss ho jaye to bhi pause ho.
+            # Alone timer chalta rahega; 5 minute koi na aaye to leave.
+            _sync_voice_auto_pause(guild, humans_present=False)
             since = _voice_alone_since.setdefault(guild_id, now)
             if now - since >= VOICE_ALONE_SECONDS:
                 # Leave se pehle dobara verify: ab bhi koi user nahi?
@@ -2334,6 +3060,7 @@ def _stop_voice_watcher(guild_id: int) -> None:
     if task is not None and not task.done() and task is not asyncio.current_task():
         task.cancel()
     _voice_alone_since.pop(guild_id, None)
+    _voice_auto_paused.discard(guild_id)
 
 
 @bot.event
@@ -2347,6 +3074,8 @@ async def on_voice_state_update(member, before, after):
             print(f"Voice disconnected guild={guild.id}", flush=True)
         else:                          # bot join/move hua: watcher chalao
             _ensure_voice_watcher(guild)
+            # Bot khali channel mein move ho to pause, user walay mein resume.
+            _sync_voice_auto_pause(guild)
             _vs = getattr(member, "voice", None)
             print(f"Voice state guild={guild.id} channel={after.channel.id} "
                   f"mute={getattr(_vs, 'mute', None)} "
@@ -2356,8 +3085,19 @@ async def on_voice_state_update(member, before, after):
         return
     vc = guild.voice_client
     if vc and vc.is_connected():
-        # Koi member voice se gaya/aaya: watcher 5-minute no-user check karega.
         _ensure_voice_watcher(guild)
+        if getattr(member, "bot", False):
+            return  # dusra bot aaye/jaye to human count nahi badalta
+        bot_channel = getattr(vc, "channel", None)
+        if after.channel is not None and after.channel == bot_channel:
+            # User bot walay channel mein aaya: auto-pause resume foran.
+            _sync_voice_auto_pause(guild, humans_present=True)
+        elif before.channel is not None and before.channel == bot_channel:
+            # User bot walay channel se gaya. Cache update ka wait kiye
+            # baghair baqi humans gin lo; akhri user gaya to pause foran.
+            remaining = [m for m in _humans_in_voice(vc)
+                         if getattr(m, "id", None) != member.id]
+            _sync_voice_auto_pause(guild, humans_present=bool(remaining))
 
 
 def _ffmpeg_exe() -> str:
@@ -2399,7 +3139,7 @@ def _schedule_play_next(guild) -> None:
 
 
 class BufferedOpusSource(discord.AudioSource):
-    """FFmpegOpusAudio ke aage packet buffer (default 6 seconds).
+    """FFmpeg audio ke aage packet/frame buffer (default 6 seconds).
 
     Bina buffer ke discord.py ka player thread har 20ms ffmpeg pipe se
     packet parhta hai; ffmpeg/CPU ki zara si dair par packet late hota hai
@@ -2409,8 +3149,10 @@ class BufferedOpusSource(discord.AudioSource):
     """
 
     def __init__(self, source, max_packets: int = MUSIC_BUFFER_PACKETS,
-                 prebuffer_packets: int = MUSIC_PREBUFFER_PACKETS):
+                 prebuffer_packets: int = MUSIC_PREBUFFER_PACKETS,
+                 is_opus: bool = True):
         self._source = source
+        self._is_opus = is_opus
         self._prebuffer = max(0, min(prebuffer_packets, max_packets))
         self._queue: _queue.Queue = _queue.Queue(maxsize=max_packets)
         self._stopped = threading.Event()
@@ -2481,7 +3223,7 @@ class BufferedOpusSource(discord.AudioSource):
                     return b""
 
     def is_opus(self) -> bool:
-        return True
+        return self._is_opus
 
     def cleanup(self):
         self._stopped.set()
@@ -2569,29 +3311,50 @@ async def _play_next_async(guild: discord.Guild):
         # straight from the CDN can stall silently on some hosting networks.
         local_path = track.get("local_path")
         use_local = bool(local_path and os.path.exists(local_path))
+        if (track.pop("_download_first", False) and not use_local
+                and ".m3u8" not in str(track.get("url", "")).lower()):
+            # Stream fail hua tha: ab download karke chalao (reliability
+            # fallback, aam halat mein song stream se foran bajta hai).
+            try:
+                track["local_path"] = await loop.run_in_executor(
+                    _music_io_executor, _download_track_file, track)
+                local_path = track["local_path"]
+                use_local = True
+            except Exception as dl_err:  # noqa: BLE001
+                print(f"Download fallback failed ({dl_err}); "
+                      f"streaming instead", flush=True)
         source = None
+        buffered = None
 
         def _make_source():
+            # PCM source: !vol live badalne ke liye PCMVolumeTransformer
+            # chahiye, opus packets par volume nahi lagta. Buffer pehle
+            # jaisa hai, opus encode discord.py player karega (bitrate
+            # vc.play par diya hai).
             if use_local:
-                raw = discord.FFmpegOpusAudio(
-                    local_path, executable=ffmpeg_exe, bitrate=opus_kbps,
-                    before_options="-threads 1", options=FFMPEG_OPTS["options"])
+                raw = discord.FFmpegPCMAudio(
+                    local_path, executable=ffmpeg_exe,
+                    before_options="-threads 1",
+                    options="-vn -sn -dn -threads 1")
             else:
-                raw = discord.FFmpegOpusAudio(
-                    track["url"], executable=ffmpeg_exe, bitrate=opus_kbps,
+                raw = discord.FFmpegPCMAudio(
+                    track["url"], executable=ffmpeg_exe,
                     before_options=_stream_before_options(track),
-                    options=FFMPEG_OPTS["options"])
-            buffered = BufferedOpusSource(raw)
-            # Prebuffer (1.5s packets) bhar kar hi play shuru karo taake
+                    options="-vn -sn -dn -threads 1")
+            buf = BufferedOpusSource(raw, is_opus=False)
+            # Prebuffer (1.5s frames) bhar kar hi play shuru karo taake
             # ffmpeg startup ki dair par player catch-up burst na bheje.
-            buffered.wait_ready(timeout=8)
-            return buffered
+            buf.wait_ready(timeout=8)
+            transformer = discord.PCMVolumeTransformer(
+                buf, volume=_volume_fraction(guild.id))
+            return transformer, buf
 
         try:
             # Source banana + prebuffer wait executor par: loop free rehta hai.
-            source = await loop.run_in_executor(_music_executor, _make_source)
-            if source.buffered_packets == 0:
-                err = source.error
+            source, buffered = await loop.run_in_executor(
+                _music_playback_executor, _make_source)
+            if buffered.buffered_packets == 0:
+                err = buffered.error
                 source.cleanup()
                 raise RuntimeError(
                     f"no audio packets buffered ({type(err).__name__}: {err})"
@@ -2603,6 +3366,15 @@ async def _play_next_async(guild: discord.Guild):
                 # Corrupt download: file hata kar stream se dobara try karo.
                 track["_retried_stream"] = True
                 _delete_track_file(track)
+                queues[guild.id].appendleft(track)
+                if now_playing.get(guild.id) is track:
+                    now_playing.pop(guild.id, None)
+                continue
+            if (not use_local and not track.get("_retried_download")
+                    and ".m3u8" not in str(track.get("url", "")).lower()):
+                # Stream shuru hi nahi hua: download karke ek baar aur.
+                track["_retried_download"] = True
+                track["_download_first"] = True
                 queues[guild.id].appendleft(track)
                 if now_playing.get(guild.id) is track:
                     now_playing.pop(guild.id, None)
@@ -2635,7 +3407,9 @@ async def _play_next_async(guild: discord.Guild):
         started = time.monotonic()
 
         def _after(err, _track=track, _started=started, _local=use_local,
-                   _source=source):
+                   _source=buffered, _transformer=source):
+            if _volume_sources.get(guild.id) is _transformer:
+                _volume_sources.pop(guild.id, None)
             if err:
                 print(f"Voice playback error: {err!r}", flush=True)
             elapsed = time.monotonic() - _started
@@ -2648,6 +3422,19 @@ async def _play_next_async(guild: discord.Guild):
                 duration = float(_track.get("duration") or 0)
             except (TypeError, ValueError):
                 duration = 0
+            # Stream foran khatam/error ho aur song lamba tha: download retry.
+            if (not _local and not _track.get("_retried_download")
+                    and not _track.get("_intentional_stop")
+                    and guild.id not in _voice_leaving
+                    and ".m3u8" not in str(_track.get("url", "")).lower()
+                    and elapsed < 3 and (duration > 10 or err)):
+                _track["_retried_download"] = True
+                _track["_download_first"] = True
+                if now_playing.get(guild.id) is _track:
+                    now_playing.pop(guild.id, None)
+                queues[guild.id].appendleft(_track)
+                _schedule_play_next(guild)
+                return
             # Local file foran khatam/error ho aur song lamba tha: stream retry.
             if (_local and not _track.get("_retried_stream")
                     and not _track.get("_intentional_stop")
@@ -2666,13 +3453,20 @@ async def _play_next_async(guild: discord.Guild):
             _schedule_play_next(guild)
 
         try:
-            vc.play(source, after=_after)
-            print(_diag + f" buffered_packets={source.buffered_packets} "
-                  f"buffer_max={MUSIC_BUFFER_PACKETS}", flush=True)
+            _volume_sources[guild.id] = source
+            vc.play(source, after=_after, bitrate=opus_kbps)
+            # Track badalte waqt sab ja chuke hon to naya song bhi pause.
+            _sync_voice_auto_pause(guild)
+            print(_diag + f" buffered_packets={buffered.buffered_packets} "
+                  f"buffer_max={MUSIC_BUFFER_PACKETS} "
+                  f"volume={_guild_volume_level(guild.id)}/{VOLUME_MAX}",
+                  flush=True)
             return
         except Exception as e:  # noqa: BLE001 - queue must not stall silently
             print(f"Voice play failed for {track.get('title')!r}: "
                   f"{type(e).__name__}: {e}", flush=True)
+            if _volume_sources.get(guild.id) is source:
+                _volume_sources.pop(guild.id, None)
             try:
                 source.cleanup()
             except Exception:  # noqa: BLE001
@@ -2887,7 +3681,8 @@ async def ensure_voice(ctx) -> bool:
 @bot.command(help="Play a song by name or YouTube link")
 @commands.guild_only()
 async def play(ctx, *, query: str):
-    if not await ensure_voice(ctx):
+    _remember_music_channel(ctx)
+    if not await _music_voice_guard(ctx):
         return
     if len(queues[ctx.guild.id]) >= MAX_QUEUE:
         await _send_music_embed(
@@ -2895,83 +3690,32 @@ async def play(ctx, *, query: str):
             f"The queue is full ({MAX_QUEUE} songs). Please wait for a song "
             f"to finish, then use `{PREFIX}play <song>` again.")
         return
-    try:
-        track = await fetch_track(query)
-    except Exception as e:  # noqa: BLE001
-        print(f"fetch_track failed for {query!r}: {type(e).__name__}: {e}", flush=True)
+    # SPEED: voice join aur song search ek sath parallel. Pehle dono
+    # ek ke baad ek hote thay, phir poora song download hota tha,
+    # tab ja kar awaz aati thi. Ab search ke sath hi bot voice mein
+    # aata hai aur song stream se foran bajta hai (buffer sath hai;
+    # stream fail ho to download fallback khud chalega).
+    voice_task = asyncio.ensure_future(ensure_voice(ctx))
+    fetch_task = asyncio.ensure_future(fetch_track(query))
+    voice_ok, track = await asyncio.gather(
+        voice_task, fetch_task, return_exceptions=True)
+    if isinstance(track, Exception):
+        print(f"fetch_track failed for {query!r}: "
+              f"{type(track).__name__}: {track}", flush=True)
         await _send_music_embed(
             ctx, "Song Not Found",
             f"Song not found. Try another name with `{PREFIX}play <song>`.")
         return
-    # HLS manifest download karna bekaar hai; wo stream hi hoga.
-    # Sirf idle par pre-download: queue ke 50 songs x 60MB disk bhar denge,
-    # queued songs apni bari par stream honge.
-    is_hls = ".m3u8" in str(track.get("url", "")).lower()
-    _idle = (ctx.guild.id not in _music_starting
-             and not (ctx.voice_client and (ctx.voice_client.is_playing()
-                                            or ctx.voice_client.is_paused())))
-    if not is_hls and _idle and not queues[ctx.guild.id]:
-        try:  # pre-download so playback does not depend on CDN streaming
-            fd, path = tempfile.mkstemp(prefix="enigma-music-", suffix=".audio")
-            os.close(fd)
-
-            def _download():
-                headers = {"User-Agent": "Mozilla/5.0"}
-                extra = track.get("http_headers")
-                if isinstance(extra, dict):
-                    headers.update({str(k): str(v) for k, v in extra.items()})
-                req = urllib.request.Request(track["url"], headers=headers)
-                total = 0
-                _deadline = time.monotonic() + 45
-                with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
-                    ctype = (resp.headers.get_content_type() or "").lower()
-                    if "mpegurl" in ctype or "text/html" in ctype:
-                        raise RuntimeError(f"not audio content-type: {ctype}")
-                    while True:
-                        if time.monotonic() > _deadline:
-                            raise RuntimeError("download timed out")
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > MAX_DOWNLOAD_BYTES:
-                            raise RuntimeError("download too large")
-                        f.write(chunk)
-                # Corrupt/HTML file ffmpeg par foran fail hogi; pehle validate
-                # karo taake stream fallback mile, song skip na ho.
-                probe = subprocess.run(
-                    [_ffmpeg_exe(), "-v", "error", "-i", path,
-                     "-t", "2", "-f", "null", "-"],
-                    capture_output=True, timeout=30)
-                if probe.returncode != 0:
-                    raise RuntimeError("downloaded file is not valid audio")
-                return total
-
-            size = await asyncio.get_running_loop().run_in_executor(_music_executor, _download)
-            print(f"Downloaded {track['title']!r}: {size} bytes", flush=True)
-            if size > 0:  # ffmpeg validation pehle ho chuki hai
-                track["local_path"] = path
-            else:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        except Exception as dl_err:  # noqa: BLE001
-            print(f"Pre-download failed ({dl_err}); streaming instead", flush=True)
-            try:
-                os.remove(path)
-            except (NameError, OSError):
-                pass
-    # Download ke dauran !leave ho sakta hai.
+    if voice_ok is not True:
+        # ensure_voice apna warning bhej chuka hai.
+        return
     if not ctx.guild or not ctx.voice_client or not ctx.voice_client.is_connected():
-        _delete_track_file(track)
         await _send_music_embed(
             ctx, "Voice Disconnected",
             f"The voice channel disconnected. Join a voice channel and use "
             f"`{PREFIX}play <song>` again.")
         return
     if len(queues[ctx.guild.id]) >= MAX_QUEUE:  # fetch ke dauran race
-        _delete_track_file(track)
         await _send_music_embed(
             ctx, "Queue Full",
             f"The queue is full ({MAX_QUEUE} songs). Please wait for a song "
@@ -3025,11 +3769,13 @@ async def pause(ctx):
     if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client and ctx.voice_client.is_playing():
+        _voice_auto_paused.discard(ctx.guild.id)  # manual pause
         ctx.voice_client.pause()
         await _send_music_embed(
             ctx, "Playback Paused",
             f"Music has been paused. Use `{PREFIX}resume` to continue.")
     elif ctx.voice_client and ctx.voice_client.is_paused():
+        _voice_auto_paused.discard(ctx.guild.id)  # manual pause confirm
         await _send_music_embed(
             ctx, "Playback Paused",
             f"Music is already paused. Use `{PREFIX}resume` to continue.")
@@ -3046,6 +3792,7 @@ async def resume(ctx):
     if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client and ctx.voice_client.is_paused():
+        _voice_auto_paused.discard(ctx.guild.id)
         ctx.voice_client.resume()
         await _send_music_embed(
             ctx, "Playback Resumed",
@@ -3065,6 +3812,7 @@ async def stop(ctx):
     _remember_music_channel(ctx)
     if not await _music_voice_guard(ctx):
         return
+    _voice_auto_paused.discard(ctx.guild.id)
     _clear_queue_files(ctx.guild.id)
     current = now_playing.get(ctx.guild.id)
     if isinstance(current, dict):
@@ -3105,12 +3853,76 @@ async def queue(ctx):
             chunk.strip())
 
 
+def _guild_volume_level(guild_id: int) -> int:
+    """Guild ka volume level 0 (mute) .. 15 (full), default full."""
+    try:
+        level = int(music_volumes.get(guild_id, VOLUME_MAX))
+    except (TypeError, ValueError):
+        level = VOLUME_MAX
+    return max(0, min(VOLUME_MAX, level))
+
+
+def _volume_fraction(guild_id: int) -> float:
+    return _guild_volume_level(guild_id) / VOLUME_MAX
+
+
+@bot.command(help="Set music volume 1-15, mute or full")
+async def vol(ctx, level: str = None):
+    _remember_music_channel(ctx)
+    if not await _music_voice_guard(ctx):
+        return
+    usage = (f"Use `{PREFIX}vol <1-15>`, `{PREFIX}vol mute` or "
+             f"`{PREFIX}vol full`.")
+    if level is None:
+        current = _guild_volume_level(ctx.guild.id)
+        label = "muted" if current == 0 else f"{current}/{VOLUME_MAX}"
+        await _send_music_embed(
+            ctx, "Volume", f"Current volume: **{label}**. {usage}")
+        return
+    text = str(level).strip().lower()
+    if text == "mute":
+        new_level = 0
+    elif text == "full":
+        new_level = VOLUME_MAX
+    elif text.isdigit() and 1 <= int(text) <= VOLUME_MAX:
+        new_level = int(text)
+    else:
+        await _send_music_embed(
+            ctx, "Volume", f"Volume must be 1-{VOLUME_MAX}, mute or full. {usage}")
+        return
+    music_volumes[ctx.guild.id] = new_level
+    live = _volume_sources.get(ctx.guild.id)
+    if live is not None:
+        try:
+            live.volume = new_level / VOLUME_MAX
+        except Exception:  # noqa: BLE001 - setting next song par lag jayegi
+            pass
+    playing = bool(ctx.voice_client and (ctx.voice_client.is_playing()
+                                          or ctx.voice_client.is_paused()))
+    suffix = "" if playing else " It will apply to the next song."
+    if new_level == 0:
+        await _send_music_embed(
+            ctx, "Volume Muted",
+            f"Music muted.{suffix} Use `{PREFIX}vol full` or "
+            f"`{PREFIX}vol <1-15>` to unmute.")
+    elif new_level == VOLUME_MAX:
+        await _send_music_embed(
+            ctx, "Volume Full",
+            f"Volume set to full ({VOLUME_MAX}/{VOLUME_MAX}).{suffix} "
+            f"Use `{PREFIX}vol mute` to mute.")
+    else:
+        await _send_music_embed(
+            ctx, "Volume",
+            f"Volume set to **{new_level}/{VOLUME_MAX}**.{suffix} {usage}")
+
+
 @bot.command(help="Bot leaves voice channel")
 async def leave(ctx):
     _remember_music_channel(ctx)
     if not await _music_voice_guard(ctx):
         return
     if ctx.voice_client:
+        _voice_auto_paused.discard(ctx.guild.id)
         _voice_leaving.add(ctx.guild.id)
         try:
             _clear_queue_files(ctx.guild.id)
@@ -3547,15 +4359,16 @@ async def find_list_with_source(ctx, want: str, fmt=None):
         if text:
             return text, ctx.channel
         if fmt and ctx.guild:
-            for channel in ctx.guild.text_channels:
-                if channel.id == ctx.channel.id:
-                    continue
-                try:
-                    text = await _search_channel(channel, want, fmt)
-                except Exception:  # noqa: BLE001 - no access to that channel
-                    continue
-                if text:
-                    return text, channel
+            # Baqi channels parallel dhoondho: ek ek karke 1000 messages
+            # parhna boht slow tha. Pehle channel ka result pehle milega.
+            others = [c for c in ctx.guild.text_channels
+                      if c.id != ctx.channel.id]
+            results = await asyncio.gather(
+                *(_search_channel(c, want, fmt) for c in others),
+                return_exceptions=True)
+            for channel, found in zip(others, results):
+                if isinstance(found, str) and found:
+                    return found, channel
     except Exception as e:  # noqa: BLE001
         print(f"List history search failed: {type(e).__name__}: {e}", flush=True)
     return None, None
@@ -3797,6 +4610,29 @@ async def send_list_count(ctx, text: str):
     await _send_long(ctx, "\n".join(lines))
 
 
+async def _replied_message_content(message) -> str:
+    """Content of the message this one replies to, or "" if none/unavailable.
+
+    Discord usually resolves the reference for free; when it does not
+    (deleted/uncached message) fetch it once. Any failure returns "" so
+    the caller can warn instead of counting the wrong thing.
+    """
+    reference = getattr(message, "reference", None)
+    if not reference:
+        return ""
+    ref = getattr(reference, "resolved", None)
+    if not isinstance(ref, discord.Message):
+        message_id = getattr(reference, "message_id", None)
+        channel = getattr(message, "channel", None)
+        if not message_id or channel is None:
+            return ""
+        try:
+            ref = await channel.fetch_message(message_id)
+        except Exception:  # noqa: BLE001 - deleted/no access: warn, never guess
+            return ""
+    return (getattr(ref, "content", "") or "").strip()
+
+
 @bot.command(help="Count items in a list", aliases=["list", "gino"])
 async def count(ctx, *, text: str = ""):
     if not ctx.guild:
@@ -3820,7 +4656,17 @@ async def count(ctx, *, text: str = ""):
         _save_state(state)
         await ctx.send("🔄 List reset. The next list will start from its own starting number.")
         return
-    body = text or ctx.message.content.split(None, 1)[-1]
+    body = text.strip()
+    if not body:
+        # Reply to a list + "!count" / "!gino" / "!list" (Umair,
+        # 2026-12-18 screenshot): count the replied-to list, exactly like
+        # a reply-mention. The command itself is never the list — before
+        # this fix a bare "!count" counted itself ("1. !count, Total = 1").
+        body = await _replied_message_content(ctx.message)
+        if not body:
+            await ctx.send("📋 Reply to a list with `!count`, or send "
+                           "`!count` with the list after it.")
+            return
     await send_list_count(ctx, body)
 
 
@@ -3977,8 +4823,16 @@ async def ping(ctx):
     await ctx.send(f"🏓 Pong! {ms}ms")
 
 
+_help_embed_cache: dict = {}
+
+
 @bot.command(help="Show all commands")
 async def help(ctx):
+    # Help har dafa dobara banana bekaar hai: ek dafa banao, copy bhejo.
+    _cache_key = ctx.guild is None
+    if _cache_key in _help_embed_cache:
+        await ctx.send(embed=copy.deepcopy(_help_embed_cache[_cache_key]))
+        return
     # Help shows the commands only, publicly (Umair, 2026-12-16).
     # The process behind them is never explained. All help text is English,
     # including the DM section (Umair, 2026-12-17).
@@ -4003,7 +4857,8 @@ async def help(ctx):
         # DM help: only commands that work in DM (Umair, 2026-12-17).
         embed.add_field(name="⚙️ General", inline=False, value=(
             f"`{PREFIX}help` — Show all commands • `{PREFIX}ping` — Check bot speed"))
-        await ctx.send(embed=embed)
+        _help_embed_cache[_cache_key] = embed
+        await ctx.send(embed=copy.deepcopy(embed))
         return
     embed.add_field(name="🎵 Music", inline=False, value=(
         f"`{PREFIX}play <song or link>` — Play a song\n"
@@ -4011,7 +4866,9 @@ async def help(ctx):
         f"`{PREFIX}skip` — Skip current song • `{PREFIX}pause` — Pause music • "
         f"`{PREFIX}resume` — Resume music\n"
         f"`{PREFIX}stop` — Stop music and clear queue • `{PREFIX}queue` — Show music queue • "
-        f"`{PREFIX}leave` — Bot leaves voice channel"))
+        f"`{PREFIX}leave` — Bot leaves voice channel\n"
+        f"`{PREFIX}vol <1-15>` — Set volume • `{PREFIX}vol mute` — Mute music • "
+        f"`{PREFIX}vol full` — Full volume"))
     embed.add_field(name="📋 List (staff only)", inline=False, value=(
         "Reply to a list with @Enigma Bot — Count the list\n"
         "Send a list with @Enigma Bot — Count the list\n"
@@ -4030,7 +4887,8 @@ async def help(ctx):
         f"`{PREFIX}help` — Show all commands • `{PREFIX}ping` — Check bot speed"))
     embed.add_field(name="👋 Auto", inline=False, value=(
         "New member welcome message • anti-spam auto-delete"))
-    await ctx.send(embed=embed)
+    _help_embed_cache[_cache_key] = embed
+    await ctx.send(embed=copy.deepcopy(embed))
 
 @bot.event
 async def on_command_error(ctx, error):
@@ -4052,6 +4910,7 @@ async def on_command_error(ctx, error):
         "skip": f"`{PREFIX}skip`", "pause": f"`{PREFIX}pause`",
         "resume": f"`{PREFIX}resume`", "stop": f"`{PREFIX}stop`",
         "queue": f"`{PREFIX}queue`", "leave": f"`{PREFIX}leave`",
+        "vol": f"`{PREFIX}vol <1-15>` / `{PREFIX}vol mute` / `{PREFIX}vol full`",
         "count": f"`{PREFIX}count <list>`", "status": f"`{PREFIX}status <player>`",
         "ask": f"`{PREFIX}ask <message>`", "forgetme": f"`{PREFIX}forgetme`",
         "tone": f"`{PREFIX}tone list` / `{PREFIX}tone <name>` / `{PREFIX}tone delete <name>`",
@@ -4109,7 +4968,7 @@ async def on_command_error(ctx, error):
             text = f"⚠️ Command failed. Please check the command and try again. See `{PREFIX}help`."
     try:
         # Music commands ka har reply ek hi embed style mein hoga.
-        if cmd_name in ("play", "skip", "pause", "resume", "stop", "queue", "leave"):
+        if cmd_name in ("play", "skip", "pause", "resume", "stop", "queue", "leave", "vol"):
             await _send_music_embed(ctx, "Music Command", text)
         else:
             await ctx.send(text)
