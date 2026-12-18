@@ -42,7 +42,7 @@ try:
 except Exception:  # noqa: BLE001
     ZoneInfo = None
 from types import SimpleNamespace
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
 import aiohttp
@@ -1664,10 +1664,14 @@ try:
                 os.remove(_path)
 except OSError:
     pass
+# extractor_retries=0: YouTube bot-verification ("Sign in to confirm
+# you're not a bot") par yt-dlp khud baar baar retry na kare; pehli
+# verification par hi ruk kar JioSaavn fallback chalega (neeche dekho).
 YTDL_OPTS = {"format": "bestaudio[abr<=96]/bestaudio/best", "noplaylist": True,
              "quiet": True, "default_search": "ytsearch1",
-             "source_address": "0.0.0.0", "retries": 3,
-             "fragment_retries": 3, "socket_timeout": 20}
+             "source_address": "0.0.0.0", "retries": 1,
+             "fragment_retries": 2, "extractor_retries": 0,
+             "socket_timeout": 20}
 # -threads 1: ffmpeg free host ki sari CPU na le. -compression_level 3:
 # libopus complexity default 10 se kam (benchmark mein ~40% kam CPU),
 # quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
@@ -1769,6 +1773,122 @@ def _music_tokens(value) -> list:
     stop = {"by", "the", "a", "an", "song", "official", "audio", "video"}
     return [w for w in _norm_music_text(value).split() if w not in stop]
 
+
+# --- YouTube verification cooldown + search cache + dedupe ---------------
+# Flow (Umair, 2026-12-18): /play song -> YouTube try; success to wahi
+# song, bot-verification error to YouTube retries foran band aur seedha
+# JioSaavn. Repeated verification par YouTube ko temporary cooldown:
+# cooldown ke dauran YouTube try hi nahi hoga, direct JioSaavn chalega.
+# Same song ki duplicate requests ek hi extraction share karti hain,
+# search result cache hota hai, aur extraction ek waqt mein limited hai.
+MUSIC_SEARCH_CACHE_TTL = max(0, _env_int("MUSIC_SEARCH_CACHE_TTL_SECONDS", 900))
+MUSIC_SEARCH_CACHE_MAX = max(1, _env_int("MUSIC_SEARCH_CACHE_MAX", 100))
+YOUTUBE_VERIFICATION_THRESHOLD = max(
+    1, _env_int("YOUTUBE_VERIFICATION_THRESHOLD", 2))
+YOUTUBE_COOLDOWN_SECONDS = max(
+    0, _env_int("YOUTUBE_COOLDOWN_SECONDS", 900))  # default 15 minute
+MUSIC_EXTRACTION_CONCURRENCY = max(
+    1, min(4, _env_int("MUSIC_EXTRACTION_CONCURRENCY", 1)))
+_music_search_cache: OrderedDict = OrderedDict()  # key -> (expiry, track)
+_music_cache_lock = threading.Lock()
+_music_inflight: dict = {}                        # key -> asyncio.Task
+_youtube_state_lock = threading.Lock()
+_youtube_verification_failures = 0
+_youtube_cooldown_until = 0.0
+_extraction_semaphore = threading.BoundedSemaphore(MUSIC_EXTRACTION_CONCURRENCY)
+
+
+class YouTubeVerificationError(RuntimeError):
+    """YouTube ne bot-verification manga; is par retry kabhi nahi."""
+
+
+_YOUTUBE_VERIFICATION_MARKERS = (
+    "sign in to confirm", "not a bot", "confirm you're not a bot",
+    "confirm you’re not a bot", "unusual traffic",
+    "verify you are human", "captcha",
+)
+
+
+def _is_youtube_verification_error(err) -> bool:
+    text = str(err or "").lower()
+    return any(marker in text for marker in _YOUTUBE_VERIFICATION_MARKERS)
+
+
+def _youtube_cooldown_remaining(now=None) -> float:
+    now = time.monotonic() if now is None else now
+    with _youtube_state_lock:
+        return max(0.0, _youtube_cooldown_until - now)
+
+
+def _record_youtube_verification_failure(now=None) -> float:
+    """Ek verification failure note karo; threshold par cooldown shuru.
+
+    Return: cooldown ke baqi seconds (0 = abi cooldown nahi laga).
+    """
+    global _youtube_verification_failures, _youtube_cooldown_until
+    now = time.monotonic() if now is None else now
+    with _youtube_state_lock:
+        if _youtube_cooldown_until > now:
+            return _youtube_cooldown_until - now
+        _youtube_verification_failures += 1
+        if _youtube_verification_failures >= YOUTUBE_VERIFICATION_THRESHOLD:
+            _youtube_verification_failures = 0
+            _youtube_cooldown_until = now + YOUTUBE_COOLDOWN_SECONDS
+            return float(YOUTUBE_COOLDOWN_SECONDS)
+        return 0.0
+
+
+def _record_youtube_success() -> None:
+    global _youtube_verification_failures, _youtube_cooldown_until
+    with _youtube_state_lock:
+        _youtube_verification_failures = 0
+        _youtube_cooldown_until = 0.0
+
+
+def _music_cache_key(query: str) -> str:
+    text = str(query or "").strip()
+    if text.lower().startswith(("http://", "https://")):
+        return "url:" + text
+    # Alias-normalized key: "sakoon rajveer" aur "sukoon rajvir" ek hi
+    # song hain, duplicate search/extraction nahi chalegi.
+    return "search:" + _norm_music_text(text)
+
+
+def _music_cache_get(key: str):
+    if MUSIC_SEARCH_CACHE_TTL <= 0:
+        return None
+    now = time.monotonic()
+    with _music_cache_lock:
+        item = _music_search_cache.get(key)
+        if item is None:
+            return None
+        expiry, track = item
+        if expiry <= now:
+            _music_search_cache.pop(key, None)
+            return None
+        _music_search_cache.move_to_end(key)
+        # Copy do: caller track mein local_path waghera add karta hai,
+        # cached/original dict share ho to queue entries apas mein bigren gi.
+        return copy.deepcopy(track)
+
+
+def _music_cache_put(key: str, track: dict) -> None:
+    if MUSIC_SEARCH_CACHE_TTL <= 0 or not isinstance(track, dict):
+        return
+    with _music_cache_lock:
+        _music_search_cache[key] = (
+            time.monotonic() + MUSIC_SEARCH_CACHE_TTL, copy.deepcopy(track))
+        _music_search_cache.move_to_end(key)
+        while len(_music_search_cache) > MUSIC_SEARCH_CACHE_MAX:
+            _music_search_cache.popitem(last=False)
+
+
+def _run_limited_extraction(fn, arg):
+    """Extraction (yt-dlp) ek waqt mein limited: free host CPU/UDP bache
+    aur ek hi IP se YouTube par requests ki bheed na lage."""
+    with _extraction_semaphore:
+        return fn(arg)
+
 def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
     """Rank YouTube results like a listener expects: exact title/artist first.
 
@@ -1855,6 +1975,10 @@ def _fetch_youtube_exact(query: str) -> dict:
             with yt_dlp.YoutubeDL(flat_opts) as ydl:
                 info = ydl.extract_info(f"ytsearch10:{variant}", download=False)
         except Exception as e:  # noqa: BLE001
+            if _is_youtube_verification_error(e):
+                # Bot-verification: dusra variant/retry bilkul nahi,
+                # foran ruk kar caller JioSaavn fallback chalaye ga.
+                raise YouTubeVerificationError(str(e)) from e
             last_err = e
             continue
         for entry in (info or {}).get("entries") or []:
@@ -1884,6 +2008,9 @@ def _fetch_youtube_exact(query: str) -> dict:
                 info = ydl.extract_info(target, download=False)
             track = _track_from_info(info, query)
         except Exception as e:  # noqa: BLE001
+            if _is_youtube_verification_error(e):
+                # Bot-verification: baqi candidates bhi try nahi honge.
+                raise YouTubeVerificationError(str(e)) from e
             last_err = e
             continue
         print(f"YouTube exact search {query!r} -> {track.get('title')!r} "
@@ -1896,21 +2023,54 @@ def _fetch_with_ytdlp(target: str):
         return ydl.extract_info(target, download=False)
 
 
-async def fetch_track(query: str) -> dict:
+async def _fetch_track_uncached(query: str) -> dict:
     loop = asyncio.get_running_loop()
     if query.startswith(("http://", "https://")):
-        info = await loop.run_in_executor(_music_executor, _fetch_with_ytdlp, query)
+        # Explicit link user ne khud diya hai: ek hi try, retry nahi.
+        # Verification aaye to cooldown note hoga taake aane wali search
+        # requests direct JioSaavn jayen; link ka song JioSaavn par naam
+        # se dhoondhna mumkin nahi, is liye error wapas jayega.
+        try:
+            info = await loop.run_in_executor(
+                _music_executor, _run_limited_extraction,
+                _fetch_with_ytdlp, query)
+        except Exception as e:  # noqa: BLE001
+            if _is_youtube_verification_error(e):
+                _record_youtube_verification_failure()
+                raise YouTubeVerificationError(str(e)) from e
+            raise
+        if "youtube." in query or "youtu.be" in query:
+            _record_youtube_success()
     else:
-        try:  # YouTube exact search first: exact title/artist ranking
-            return await loop.run_in_executor(_music_executor, _fetch_youtube_exact, query)
-        except Exception as yt_err:  # noqa: BLE001
-            print(f"YouTube exact fetch failed ({yt_err}); trying JioSaavn", flush=True)
+        cooldown = _youtube_cooldown_remaining()
+        if cooldown > 0:
+            print(f"YouTube cooldown active ({cooldown:.0f}s left); "
+                  f"direct JioSaavn for {query!r}", flush=True)
+        else:
+            try:  # YouTube exact search first: exact title/artist ranking
+                track = await loop.run_in_executor(
+                    _music_executor, _run_limited_extraction,
+                    _fetch_youtube_exact, query)
+                _record_youtube_success()
+                return track
+            except YouTubeVerificationError as yt_err:
+                # Retries yahin band: seedha JioSaavn, aur repeated
+                # verification par YouTube cooldown lag jayega.
+                remaining = _record_youtube_verification_failure()
+                print(f"YouTube bot verification ({yt_err}); stopping "
+                      f"YouTube retries, trying JioSaavn"
+                      + (f"; YouTube cooldown {remaining:.0f}s"
+                         if remaining > 0 else ""), flush=True)
+            except Exception as yt_err:  # noqa: BLE001
+                print(f"YouTube exact fetch failed ({yt_err}); "
+                      f"trying JioSaavn", flush=True)
         try:
             return await loop.run_in_executor(_music_executor, _fetch_jiosaavn, query)
         except Exception as js_err:  # noqa: BLE001
             print(f"JioSaavn fetch failed ({js_err}); trying SoundCloud", flush=True)
         info = await loop.run_in_executor(
-            _music_executor, _fetch_with_ytdlp, f"scsearch1:{query}")
+            _music_executor, _run_limited_extraction,
+            _fetch_with_ytdlp, f"scsearch1:{query}")
     if not info:
         raise RuntimeError("no track info")
     if "entries" in info:
@@ -1919,6 +2079,36 @@ async def fetch_track(query: str) -> dict:
             raise RuntimeError("no playable entry in search results")
         info = entries[0]
     return _track_from_info(info, query)
+
+
+def _forget_inflight(key: str, task) -> None:
+    if _music_inflight.get(key) is task:
+        _music_inflight.pop(key, None)
+    if not task.cancelled():
+        task.exception()  # retrieve: "exception never retrieved" warning na aaye
+
+
+async def fetch_track(query: str) -> dict:
+    """Cached + deduped track fetch.
+
+    Same song dobara manga jaye to cache se milega; ek hi waqt mein
+    same song ki duplicate requests ek hi extraction share karengi.
+    Har caller ko apni copy milti hai (queue/local_path alag rahe).
+    """
+    key = _music_cache_key(query)
+    cached = _music_cache_get(key)
+    if cached is not None:
+        return cached
+    task = _music_inflight.get(key)
+    if task is None:
+        async def _fetch_and_cache() -> dict:
+            track = await _fetch_track_uncached(query)
+            _music_cache_put(key, track)
+            return track
+        task = asyncio.ensure_future(_fetch_and_cache())
+        _music_inflight[key] = task
+        task.add_done_callback(lambda t, k=key: _forget_inflight(k, t))
+    return copy.deepcopy(await asyncio.shield(task))
 
 
 def _delete_track_file(track) -> None:
