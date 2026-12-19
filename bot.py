@@ -1753,16 +1753,31 @@ except OSError:
 # IPv4 setting se fallback karega (verification/429 par kabhi nahi,
 # wo bypass hoga). Rollback chahiye to env MUSIC_SOURCE_ADDRESS=0.0.0.0
 # set kar do, code change ki zaroorat nahi.
-# Format (Umair, 2026-12-19): pehle bestaudio/best (96kbps wali purani
-# cap nahi, available best audio milega). Agar sirf "Requested format
-# is not available" error aaye to _ytdlp_extract khud pehle "best",
-# phir yt-dlp default format (format selector hata kar) try karega.
-# Doosre errors (bot verification, 429, network, unavailable video)
-# par format fallback nahi chalega, taake unnecessary retries na hon.
+# Format chain (Umair, 2026-12-19): formats ek ek karke isi tartib
+# mein try honge, har step log mein nazar aayega:
+#   1. bestaudio/best
+#   2. bestaudio[ext=m4a]/bestaudio/best
+#   3. bestaudio[ext=webm]/bestaudio/best
+#   4. 140/251/250/249/18/bestaudio/best
+#   5. best*[acodec!=none]
+#   6. best
+#   7. yt-dlp default (format selector hata kar)
+# Agla format sirf "Requested format is not available" error par
+# try hoga. Doosre errors (bot verification, 429, network,
+# unavailable video) par format fallback nahi chalega, taake
+# unnecessary retries na hon.
 # Agar YouTube sirf image/storyboard de (koi audio format hi na ho)
-# to _track_from_info use reject karke JioSaavn/SoundCloud fallback
+# to saare formats fail honge aur JioSaavn/SoundCloud fallback
 # chalega, image kabhi song ban kar nahi chalegi.
-YTDL_OPTS = {"format": "bestaudio/best",
+YTDL_FORMAT_CHAIN = [
+    "bestaudio/best",
+    "bestaudio[ext=m4a]/bestaudio/best",
+    "bestaudio[ext=webm]/bestaudio/best",
+    "140/251/250/249/18/bestaudio/best",
+    "best*[acodec!=none]",
+    "best",
+]
+YTDL_OPTS = {"format": YTDL_FORMAT_CHAIN[0],
              "noplaylist": True,
              "quiet": True, "default_search": "ytsearch1",
              "retries": 1,
@@ -2303,35 +2318,47 @@ def _ytdlp_extract_once(target: str, opts: dict):
 
 
 def _ytdlp_extract(target: str, opts: dict):
-    """yt-dlp extraction with automatic format fallback.
+    """yt-dlp extraction with one-by-one format chain fallback.
 
-    Pehle opts wala format (aam tor par bestaudio/best). Sirf
-    "Requested format is not available" par pehle "best", phir
-    yt-dlp default format (format selector hata kar) try hoga.
-    Har try mein network fallback (_ytdlp_extract_once) waisa hi
-    rahega. Doosre errors par koi extra try nahi.
+    Formats YTDL_FORMAT_CHAIN ki tartib mein ek ek karke try hote
+    hain (opts wala format pehle, phir baqi chain, aakhir mein
+    yt-dlp default). Har step log hota hai. Agla format sirf
+    "Requested format is not available" par try hoga; doosre
+    errors par foran ruk jayega. Har try mein network fallback
+    (_ytdlp_extract_once) waisa hi rahega. Cookies opts bilkul
+    waisay hi har try mein jate hain, change nahi hote.
     """
-    try:
+    if "format" not in opts:
         return _ytdlp_extract_once(target, opts)
-    except Exception as e:  # noqa: BLE001
-        if "format" not in opts or not _is_format_unavailable_error(e):
-            raise
-        last_err = e
-    alternatives = []
-    if opts.get("format") != "best":
-        alternatives.append({**opts, "format": "best"})
-    alternatives.append({k: v for k, v in opts.items() if k != "format"})
-    for alt_opts in alternatives:
-        label = alt_opts.get("format", "yt-dlp default")
-        print(f"Requested format is not available; "
-              f"retrying with format={label}", flush=True)
+    chain = [opts["format"]]
+    chain += [f for f in YTDL_FORMAT_CHAIN if f not in chain]
+    total = len(chain) + 1  # +1 = yt-dlp default aakhri step
+    last_err = None
+    for step, fmt in enumerate(chain, start=1):
+        print(f"Format try {step}/{total}: {fmt}", flush=True)
         try:
-            return _ytdlp_extract_once(target, alt_opts)
+            info = _ytdlp_extract_once(target, {**opts, "format": fmt})
+            print(f"Format OK {step}/{total}: {fmt}", flush=True)
+            return info
         except Exception as e:  # noqa: BLE001
             if not _is_format_unavailable_error(e):
                 raise
             last_err = e
-    raise last_err
+            print(f"Format fail {step}/{total}: {fmt} "
+                  f"(Requested format is not available)", flush=True)
+    # Aakhri step: yt-dlp default format (selector hata kar).
+    print(f"Format try {total}/{total}: yt-dlp default", flush=True)
+    default_opts = {k: v for k, v in opts.items() if k != "format"}
+    try:
+        info = _ytdlp_extract_once(target, default_opts)
+        print(f"Format OK {total}/{total}: yt-dlp default", flush=True)
+        return info
+    except Exception as e:  # noqa: BLE001
+        if not _is_format_unavailable_error(e):
+            raise
+        print(f"Format fail {total}/{total}: yt-dlp default "
+              f"(Requested format is not available)", flush=True)
+        raise e from last_err
 
 
 def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
