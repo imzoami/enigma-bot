@@ -1825,8 +1825,12 @@ def _setup_youtube_cookies() -> str:
                 print(f"YouTube cookies: {path} mein youtube.com ki cookie "
                       f"nahi mili, skip", flush=True)
                 continue
-            if not text.startswith("# Netscape HTTP Cookie File"):
-                text = "# Netscape HTTP Cookie File\n" + text
+            # Sirf youtube/google cookies temp file mein jayengi
+            # (facebook/github waghera ki cookies bot ko nahi chahiye).
+            keep = [ln for ln in cookie_lines
+                    if any(d in ln.split("\t")[0]
+                           for d in ("youtube.com", "google."))]
+            text = "# Netscape HTTP Cookie File\n" + "\n".join(keep) + "\n"
             fd, tmp_path = tempfile.mkstemp(prefix="enigma-ytcookies-",
                                             suffix=".txt")
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
@@ -1849,6 +1853,53 @@ def _setup_youtube_cookies() -> str:
 YOUTUBE_COOKIES_PATH = _setup_youtube_cookies()
 if YOUTUBE_COOKIES_PATH:
     YTDL_OPTS["cookiefile"] = YOUTUBE_COOKIES_PATH
+
+# ---- v3 additions (2026-12-19): FadeHost IP par YouTube sirf images deta
+# hai, is liye code-side ke saare raaste: proxy, cookies, JS runtime,
+# player_client rotation, aur Piped/Invidious audio fallback. ----
+# Sab optional env vars hain (FadeHost panel mein Environment Variables):
+#   YTDL_PROXY          = http://user:pass@host:port  (sab se taqatwar fix:
+#                         residential/ISP proxy, datacenter IP block bypass)
+#   YTDL_PLAYER_CLIENTS = default,tv,mweb,android_vr,ios
+#   YTDL_JS_RUNTIMES    = node,deno   (jo host par installed ho)
+#   PIPED_INSTANCES     = comma separated Piped API URLs
+#   INVIDIOUS_INSTANCES = comma separated Invidious URLs
+_YTDL_PROXY = os.environ.get("YTDL_PROXY", "").strip()
+if _YTDL_PROXY:
+    YTDL_OPTS["proxy"] = _YTDL_PROXY
+
+_YT_JS_RUNTIMES = [r.strip() for r in os.environ.get(
+    "YTDL_JS_RUNTIMES", "node,deno").split(",") if r.strip()]
+if _YT_JS_RUNTIMES:
+    YTDL_OPTS["js_runtimes"] = {r: {} for r in _YT_JS_RUNTIMES}
+    # n-challenge solver script yt-dlp khud download kar le.
+    YTDL_OPTS["remote_components"] = ["ejs:github"]
+
+_YT_CLIENT_ORDER = [c.strip() for c in os.environ.get(
+    "YTDL_PLAYER_CLIENTS",
+    "default,tv,mweb,android_vr,ios").split(",") if c.strip()]
+_YT_CLIENT_BUDGET_SECONDS = 8.0    # ek song par clients ka total waqt
+_YT_ALL_FAILED_COOLDOWN = 300.0    # sab fail: 5 min seedha fallback
+_yt_good_client = None
+_yt_all_failed_until = 0.0
+_alt_failed_until = 0.0
+_ALT_FAILED_COOLDOWN = 120.0
+
+_PIPED_INSTANCES = [u.strip().rstrip("/") for u in os.environ.get(
+    "PIPED_INSTANCES",
+    "https://pipedapi.kavin.rocks,https://pipedapi.adminforge.de,"
+    "https://api.piped.private.coffee,https://pipedapi.leptons.xyz"
+).split(",") if u.strip()]
+_INVIDIOUS_INSTANCES = [u.strip().rstrip("/") for u in os.environ.get(
+    "INVIDIOUS_INSTANCES",
+    "https://yewtu.be,https://inv.nadeko.net"
+).split(",") if u.strip()]
+
+
+# Ye clients cookies support nahi karte (cookies dene par yt-dlp inhe
+# skip kar deta hai), is liye inhe bina cookies ke try karte hain.
+_YT_NO_COOKIE_CLIENTS = {"android_vr", "ios", "android", "tv_simply"}
+
 # -threads 1: ffmpeg free host ki sari CPU na le. -compression_level 3:
 # libopus complexity default 10 se kam (benchmark mein ~40% kam CPU),
 # quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
@@ -2322,7 +2373,7 @@ def _ytdlp_extract_once(target: str, opts: dict):
         return info
 
 
-def _ytdlp_extract(target: str, opts: dict):
+def _ytdlp_extract_chain(target: str, opts: dict):
     """yt-dlp extraction with one-by-one format chain fallback.
 
     Formats YTDL_FORMAT_CHAIN ki tartib mein ek ek karke try hote
@@ -2364,6 +2415,136 @@ def _ytdlp_extract(target: str, opts: dict):
         print(f"Format fail {total}/{total}: yt-dlp default "
               f"(Requested format is not available)", flush=True)
         raise e from last_err
+
+
+def _alt_get_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        return json.load(resp)
+
+
+def _alt_audio_info(video_id: str) -> dict:
+    """Piped/Invidious se audio, sab servers ek saath (parallel).
+
+    Pehla jawab jis ke paas audio ho wahi liya jata hai; total max 6
+    second. Wahi video_id (YouTube API ka chuna hua exact song) chalta
+    hai, is liye ghalat song ka khatra nahi.
+    """
+    import concurrent.futures as cf
+    global _alt_failed_until
+    if time.monotonic() < _alt_failed_until:
+        raise RuntimeError("alt audio sources cooling down")
+
+    def _fmt(i, url, mime, bitrate_bps):
+        is_webm = "webm" in str(mime or "").lower()
+        return {"format_id": f"alt-{i}", "url": url,
+                "ext": "webm" if is_webm else "m4a",
+                "acodec": "opus" if is_webm else "mp4a.40.2",
+                "vcodec": "none", "protocol": "https",
+                "abr": (float(bitrate_bps or 0) / 1000.0) or None}
+
+    def _info(data, fmts, duration):
+        return {"title": data.get("title") or video_id,
+                "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+                "duration": duration, "formats": fmts, "http_headers": {}}
+
+    def _piped(base):
+        data = _alt_get_json(f"{base}/streams/{video_id}")
+        fmts = [_fmt(i, x["url"], x.get("mimeType"), x.get("bitrate"))
+                for i, x in enumerate(data.get("audioStreams") or [])
+                if x.get("url") and not x.get("videoOnly")]
+        if not fmts:
+            raise RuntimeError("no audio")
+        return base, _info(data, fmts, data.get("duration"))
+
+    def _invidious(base):
+        data = _alt_get_json(f"{base}/api/v1/videos/{video_id}?local=true")
+        fmts = [_fmt(i, x["url"], x.get("type"), x.get("bitrate"))
+                for i, x in enumerate(data.get("adaptiveFormats") or [])
+                if x.get("url") and str(x.get("type") or "").startswith("audio/")]
+        if not fmts:
+            raise RuntimeError("no audio")
+        return base, _info(data, fmts, data.get("lengthSeconds"))
+
+    jobs = ([(_piped, b) for b in _PIPED_INSTANCES]
+            + [(_invidious, b) for b in _INVIDIOUS_INSTANCES])
+    if not jobs:
+        raise RuntimeError("no alt instances configured")
+    pool = cf.ThreadPoolExecutor(max_workers=min(8, len(jobs)))
+    try:
+        futures = [pool.submit(fn, base) for fn, base in jobs]
+        try:
+            for fut in cf.as_completed(futures, timeout=6):
+                try:
+                    base, info = fut.result()
+                except Exception:  # noqa: BLE001
+                    continue
+                print(f"Alt audio OK via {base}", flush=True)
+                return info
+        except cf.TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False)
+    _alt_failed_until = time.monotonic() + _ALT_FAILED_COOLDOWN
+    raise RuntimeError("alt audio sources failed")
+
+
+def _ytdlp_extract(target: str, opts: dict):
+    """Entry point. YouTube video par client rotation + alt fallback,
+    baqi (search, SoundCloud) par purani format chain."""
+    global _yt_good_client, _yt_all_failed_until
+    video_id = (None if opts.get("extract_flat")
+                else _youtube_video_id(target))
+    if not video_id:
+        return _ytdlp_extract_chain(target, opts)
+
+    base = dict(opts)
+    base.setdefault("format", YTDL_FORMAT_CHAIN[0])
+    last_err = None
+    now = time.monotonic()
+    if now >= _yt_all_failed_until:
+        order = list(_YT_CLIENT_ORDER)
+        good = _yt_good_client
+        if good in order:
+            order.remove(good)
+            order.insert(0, good)
+        deadline = now + _YT_CLIENT_BUDGET_SECONDS
+        for client in order:
+            if time.monotonic() > deadline:
+                print("YouTube client budget khatam", flush=True)
+                break
+            attempt = dict(base)
+            if client in _YT_NO_COOKIE_CLIENTS:
+                attempt.pop("cookiefile", None)
+            if client != "default":
+                attempt["extractor_args"] = {
+                    "youtube": {"player_client": [client]}}
+            print(f"YouTube client try: {client}", flush=True)
+            try:
+                info = _ytdlp_extract_once(target, attempt)
+                _track_from_info(info, "")  # audio hai? warna exception
+                _yt_good_client = client
+                _yt_all_failed_until = 0.0
+                print(f"YouTube client OK: {client}", flush=True)
+                return info
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                print(f"YouTube client fail: {client} ({str(e)[:120]})",
+                      flush=True)
+                if _is_youtube_rate_limit_error(e):
+                    break  # 429: aur clients se halat kharab hogi
+        else:
+            _yt_all_failed_until = (time.monotonic()
+                                    + _YT_ALL_FAILED_COOLDOWN)
+            print("Sab YouTube clients fail; 5 min seedha alt fallback",
+                  flush=True)
+    try:
+        return _alt_audio_info(video_id)
+    except Exception as alt_err:  # noqa: BLE001
+        print(f"Alt audio fallback failed ({alt_err})", flush=True)
+    if last_err is None:
+        last_err = RuntimeError("Requested format is not available")
+    raise last_err
 
 
 def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
