@@ -2813,11 +2813,10 @@ async def _fetch_track_uncached(query: str) -> dict:
         # 429 YouTube cooldown nahi lagaye ga.
         is_youtube_link = "youtube." in query or "youtu.be" in query
         video_id = _youtube_video_id(query) if is_youtube_link else None
-        if video_id and (_youtube_cooldown_remaining() > 0
-                         or (YOUTUBE_API_FAST_JIOSAAVN and _youtube_api_key())):
-            # Fast: link ka title le kar seedha JioSaavn. YouTube audio
-            # ki bot-verification ka wait hi nahi. JioSaavn par na mile
-            # to neeche YouTube audio phir bhi try hoga.
+        if video_id and _youtube_cooldown_remaining() > 0:
+            # YouTube first (Umair, 2026-12-19): link seedha YouTube
+            # se chalega. Sirf cooldown ke dauran title se JioSaavn,
+            # warna neeche YouTube audio pehle try hoga.
             print("YouTube link title se direct JioSaavn for "
                   f"{query!r}", flush=True)
             try:
@@ -2864,94 +2863,6 @@ async def _fetch_track_uncached(query: str) -> dict:
         if cooldown > 0:
             print(f"YouTube cooldown active ({cooldown:.0f}s left); "
                   f"direct JioSaavn for {query!r}", flush=True)
-        elif YOUTUBE_API_FAST_JIOSAAVN and _youtube_api_key():
-            # FAST PATH: YouTube API sirf exact naam ke liye, song
-            # seedha JioSaavn se. Host par YouTube audio bot-check mein
-            # seconds zaya karta tha; wo wait ab hai hi nahi.
-            # API metadata aur asal query ki JioSaavn search parallel:
-            # dono ka wait jama nahi hoga, jo lambi hai utna hi lagega.
-            metadata, js_track = await asyncio.gather(
-                loop.run_in_executor(
-                    _music_io_executor, _youtube_api_metadata, query),
-                loop.run_in_executor(
-                    _music_io_executor, _fetch_jiosaavn, query),
-                return_exceptions=True)
-            if isinstance(metadata, Exception):
-                print(f"YouTube Data API metadata failed "
-                      f"({_sanitize_youtube_api_error(metadata)}); "
-                      f"using yt-dlp search", flush=True)
-                metadata = None
-            if metadata:
-                jiosaavn_query = metadata["fallback_query"]
-                print(f"YouTube API title {metadata['title']!r}; "
-                      f"direct JioSaavn {jiosaavn_query!r}", flush=True)
-                if not isinstance(js_track, Exception):
-                    # Asal query wala song exact title se match kare to
-                    # wahi chalao, dusri JioSaavn search ki zaroorat nahi.
-                    want = set(_music_tokens(jiosaavn_query))
-                    got = set(_norm_music_text(
-                        js_track.get("title", "")).split())
-                    if want and len(want & got) >= max(1, len(want) - 1):
-                        return js_track
-                if _norm_music_text(jiosaavn_query) != _norm_music_text(query):
-                    try:
-                        return await loop.run_in_executor(
-                            _music_io_executor, _fetch_jiosaavn,
-                            jiosaavn_query)
-                    except Exception as js_err:  # noqa: BLE001
-                        print(f"JioSaavn fast path failed for "
-                              f"{jiosaavn_query!r} ({js_err})", flush=True)
-                if not isinstance(js_track, Exception):
-                    # Exact title wala na mila, asal query wala match
-                    # gate pass kar chuka hai: wahi chalao.
-                    return js_track
-                # JioSaavn par nahi mila: ab YouTube audio try karo,
-                # phir SoundCloud. Koi song miss nahi hoga.
-                try:
-                    track = await loop.run_in_executor(
-                        _music_io_executor, _run_limited_extraction,
-                        lambda t: _fetch_youtube_candidate(
-                            t, query, jiosaavn_query),
-                        metadata["target"])
-                    _record_youtube_success()
-                    return track
-                except YouTubeVerificationError as yt_err:
-                    rate_limited = isinstance(yt_err, YouTubeRateLimitError)
-                    _record_youtube_verification_failure(
-                        immediate=rate_limited)
-                    print(f"YouTube audio blocked ({yt_err}); "
-                          f"trying SoundCloud", flush=True)
-                except Exception as yt_err:  # noqa: BLE001
-                    print(f"YouTube audio failed ({yt_err}); "
-                          f"trying SoundCloud", flush=True)
-                return await loop.run_in_executor(
-                    _music_io_executor, _run_limited_extraction,
-                    _fetch_soundcloud, query)
-            if not isinstance(js_track, Exception):
-                return js_track
-            # Metadata na mile to purana exact-search rasta neeche hai.
-            try:
-                track = await loop.run_in_executor(
-                    _music_io_executor, _run_limited_extraction,
-                    _fetch_youtube_exact, query)
-                _record_youtube_success()
-                return track
-            except YouTubeVerificationError as yt_err:
-                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
-                                  or query)
-                rate_limited = isinstance(yt_err, YouTubeRateLimitError)
-                remaining = _record_youtube_verification_failure(
-                    immediate=rate_limited)
-                print(f"YouTube {'rate limit 429' if rate_limited else 'bot verification'} "
-                      f"({yt_err}); stopping YouTube retries, "
-                      f"trying JioSaavn"
-                      + (f"; YouTube cooldown {remaining:.0f}s"
-                         if remaining > 0 else ""), flush=True)
-            except Exception as yt_err:  # noqa: BLE001
-                jiosaavn_query = (getattr(yt_err, "fallback_query", None)
-                                  or query)
-                print(f"YouTube exact fetch failed ({yt_err}); "
-                      f"trying JioSaavn", flush=True)
         else:
             try:  # YouTube exact search first: exact title/artist ranking
                 track = await loop.run_in_executor(
@@ -3124,6 +3035,34 @@ def _humans_in_voice(vc) -> list:
 
 
 
+def _send_voice_pause_warning(guild, text: str) -> None:
+    """Auto pause/resume par warning message, 1 minute baad khud delete.
+
+    Music wale text channel mein jayega; channel na mile ya send fail
+    ho to khamoshi se guzar jao, music rukna nahi chahiye.
+    """
+    ch_id = music_text_channels.get(guild.id)
+    ch = guild.get_channel(ch_id) if ch_id else None
+    if ch is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _send() -> None:
+        try:
+            await ch.send(
+                text,
+                delete_after=60,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:  # noqa: BLE001 - warning fail ho to bhi music chale
+            pass
+
+    loop.create_task(_send())
+
+
 def _sync_voice_auto_pause(guild, humans_present: bool | None = None) -> bool:
     """Khali voice par playing song auto-pause, user wapas aaye to resume.
 
@@ -3144,6 +3083,9 @@ def _sync_voice_auto_pause(guild, humans_present: bool | None = None) -> bool:
             if vc.is_paused():
                 vc.resume()
                 print(f"Voice auto-resumed guild={guild.id}", flush=True)
+                _send_voice_pause_warning(
+                    guild,
+                    "⚠️ Someone joined the voice channel. Music resumed.")
                 return True
         return False
     # Koi human nahi: 5-minute alone timer bhi yahin se shuru rakho.
@@ -3152,6 +3094,9 @@ def _sync_voice_auto_pause(guild, humans_present: bool | None = None) -> bool:
         vc.pause()
         _voice_auto_paused.add(guild.id)
         print(f"Voice auto-paused guild={guild.id}", flush=True)
+        _send_voice_pause_warning(
+            guild,
+            "⚠️ Everyone left the voice channel. Music paused.")
         return True
     return False
 
