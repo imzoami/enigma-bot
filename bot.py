@@ -1721,7 +1721,18 @@ MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 # opus (kam CPU + kam UDP, music quality phir bhi achi), ffmpeg ek thread
 # + low compression complexity, aur packets ka bara buffer taake ffmpeg /
 # event-loop ki chhoti rukawat awaz break na kare.
-MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 48)))
+# v4: default 48 -> 96 kbps (channel ke bitrate se phir bhi cap hota hai:
+# 64k channel par 64, boosted server par 96). CPU kam rakhna ho to env
+# MUSIC_OPUS_KBPS=48 kar do.
+MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 96)))
+# ffmpeg filter (halka): 20Hz se neeche ka rumble hatao + limiter jo
+# loud songs ko clip/distort hone se rokta hai. Band karna ho to
+# MUSIC_AUDIO_FILTER=off.
+MUSIC_AUDIO_FILTER = os.environ.get(
+    "MUSIC_AUDIO_FILTER",
+    "highpass=f=20,alimiter=limit=0.95:level=disabled").strip()
+if MUSIC_AUDIO_FILTER.lower() in ("off", "0", "none", "false"):
+    MUSIC_AUDIO_FILTER = ""
 MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 300)))  # 300x20ms = 6s
 MUSIC_PREBUFFER_PACKETS = max(0, min(MUSIC_BUFFER_PACKETS,
                                      _env_int("MUSIC_PREBUFFER_PACKETS", 25)))  # 0.5s: awaz jaldi, buffer peeche bharta rahega
@@ -1868,8 +1879,10 @@ _YTDL_PROXY = os.environ.get("YTDL_PROXY", "").strip()
 if _YTDL_PROXY:
     YTDL_OPTS["proxy"] = _YTDL_PROXY
 
+# v4: FadeHost par deno har baar crash hota hai (env access hook), is liye
+# default sirf node; deno chalane ki koshish aur uski dair/warning khatam.
 _YT_JS_RUNTIMES = [r.strip() for r in os.environ.get(
-    "YTDL_JS_RUNTIMES", "node,deno").split(",") if r.strip()]
+    "YTDL_JS_RUNTIMES", "node").split(",") if r.strip()]
 if _YT_JS_RUNTIMES:
     YTDL_OPTS["js_runtimes"] = {r: {} for r in _YT_JS_RUNTIMES}
     # n-challenge solver script yt-dlp khud download kar le.
@@ -1900,11 +1913,46 @@ _INVIDIOUS_INSTANCES = [u.strip().rstrip("/") for u in os.environ.get(
 # skip kar deta hai), is liye inhe bina cookies ke try karte hain.
 _YT_NO_COOKIE_CLIENTS = {"android_vr", "ios", "android", "tv_simply"}
 
+
+class _YtdlQuietLogger:
+    """yt-dlp ke lambe JS-challenge traceback logs mein na aayen.
+
+    Song play ko in warnings se farq nahi parta (formats phir bhi mil
+    jate hain); baqi warnings/errors chhote kar ke print hote hain.
+    """
+    _noted = False
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        text = str(msg)
+        low = text.lower()
+        if ("[jsc]" in low or "jschallenge" in low or "challenge" in low
+                or "javascript runtime" in low):
+            if not _YtdlQuietLogger._noted:
+                _YtdlQuietLogger._noted = True
+                print("YouTube JS solver unavailable on this host "
+                      "(warning chhupayi ja rahi hai, song phir bhi "
+                      "chalta hai)", flush=True)
+            return
+        print(f"yt-dlp warning: {text[:300]}", flush=True)
+
+    def error(self, msg):
+        print(f"yt-dlp error: {str(msg)[:300]}", flush=True)
+
+
+YTDL_OPTS["logger"] = _YtdlQuietLogger()
+
 # -threads 1: ffmpeg free host ki sari CPU na le. -compression_level 3:
 # libopus complexity default 10 se kam (benchmark mein ~40% kam CPU),
 # quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
 FFMPEG_OPTS = {"before_options": "-threads 1 -reconnect 1 -reconnect_streamed 1 "
-                                "-reconnect_delay_max 5",
+                                "-reconnect_delay_max 5 "
+                                "-probesize 262144 -analyzeduration 1000000",
                "options": "-vn -sn -dn -threads 1 -compression_level 3 "
                           "-application audio -vbr constrained"}
 
@@ -3767,7 +3815,9 @@ async def _play_next_async(guild: discord.Guild):
         source = None
         buffered = None
 
-        def _make_source():
+        def _make_source(use_filter=True):
+            _af = (f" -af {shlex.quote(MUSIC_AUDIO_FILTER)}"
+                   if (use_filter and MUSIC_AUDIO_FILTER) else "")
             # PCM source: !vol live badalne ke liye PCMVolumeTransformer
             # chahiye, opus packets par volume nahi lagta. Buffer pehle
             # jaisa hai, opus encode discord.py player karega (bitrate
@@ -3776,16 +3826,25 @@ async def _play_next_async(guild: discord.Guild):
                 raw = discord.FFmpegPCMAudio(
                     local_path, executable=ffmpeg_exe,
                     before_options="-threads 1",
-                    options="-vn -sn -dn -threads 1")
+                    options="-vn -sn -dn -threads 1" + _af)
             else:
                 raw = discord.FFmpegPCMAudio(
                     track["url"], executable=ffmpeg_exe,
                     before_options=_stream_before_options(track),
-                    options="-vn -sn -dn -threads 1")
+                    options="-vn -sn -dn -threads 1" + _af)
             buf = BufferedOpusSource(raw, is_opus=False)
             # Prebuffer (1.5s frames) bhar kar hi play shuru karo taake
             # ffmpeg startup ki dair par player catch-up burst na bheje.
             buf.wait_ready(timeout=8)
+            if buf.buffered_packets == 0 and _af:
+                # Filter ffmpeg build par na chale to bina filter ke dobara.
+                print("Audio filter ke sath packets nahi bane; "
+                      "bina filter dobara", flush=True)
+                try:
+                    buf.cleanup()
+                except Exception:  # noqa: BLE001
+                    pass
+                return _make_source(use_filter=False)
             transformer = discord.PCMVolumeTransformer(
                 buf, volume=_volume_fraction(guild.id))
             return transformer, buf
@@ -3895,7 +3954,13 @@ async def _play_next_async(guild: discord.Guild):
 
         try:
             _volume_sources[guild.id] = source
-            vc.play(source, after=_after, bitrate=opus_kbps)
+            try:
+                vc.play(source, after=_after, bitrate=opus_kbps,
+                        bandwidth="full", signal_type="music",
+                        expected_packet_loss=0.05)
+            except TypeError:
+                # Purane discord.py mein ye options nahi hote.
+                vc.play(source, after=_after, bitrate=opus_kbps)
             # Track badalte waqt sab ja chuke hon to naya song bhi pause.
             _sync_voice_auto_pause(guild)
             print(_diag + f" buffered_packets={buffered.buffered_packets} "
@@ -3991,6 +4056,50 @@ async def _send_music_embed(ctx, title: str, description: str):
         embed=_music_embed(ctx, title, description),
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+async def _send_now_playing_card(ctx, track):
+    """YouTube-style Now Playing card: blue clickable title + thumbnail.
+
+    Sirf message ki shakal hai, song play flow ko haath nahi lagta.
+    Thumbnail/link na mile ya embed fail ho to purana embed bhej do.
+    """
+    title = str(track.get("title") or "Unknown song")[:200]
+    webpage = str(track.get("webpage") or "")
+    video_id = _youtube_video_id(webpage) if webpage else None
+    try:
+        embed = discord.Embed(
+            title=f"\U0001f3b5 {title}"[:256],
+            description=(f"Now playing. Use `{PREFIX}pause` to pause "
+                         f"or `{PREFIX}skip` to skip."),
+            color=discord.Color.from_rgb(62, 166, 255),
+            url=(f"https://www.youtube.com/watch?v={video_id}"
+                 if video_id else None),
+        )
+        if video_id:
+            embed.set_thumbnail(
+                url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+        author = getattr(ctx, "author", None)
+        if author is not None:
+            name = str(getattr(author, "display_name", None)
+                       or getattr(author, "name", None) or author)[:256]
+            avatar = (getattr(author, "display_avatar", None)
+                      or getattr(author, "avatar", None))
+            icon_url = str(getattr(avatar, "url", "") or "")
+            if icon_url:
+                embed.set_author(name=name, icon_url=icon_url)
+            else:
+                embed.set_author(name=name)
+        return await ctx.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none())
+    except Exception as exc:  # noqa: BLE001
+        print(f"now playing card failed: {type(exc).__name__}: {exc}",
+              flush=True)
+        return await _send_music_embed(
+            ctx, "Now Playing",
+            f"Now playing **{discord.utils.escape_markdown(title)}**. "
+            f"Use `{PREFIX}pause` to pause or `{PREFIX}skip` to skip.")
+
 
 
 async def _music_voice_guard(ctx) -> bool:
@@ -4172,10 +4281,7 @@ async def play(ctx, *, query: str):
             f"{len(queues[ctx.guild.id])}. Use `{PREFIX}queue` to see the queue.")
     else:
         play_next(ctx.guild)
-        await _send_music_embed(
-            ctx, "Now Playing",
-            f"Now playing **{_safe_title}**. Use `{PREFIX}pause` to pause "
-            f"or `{PREFIX}skip` to skip.")
+        await _send_now_playing_card(ctx, track)
 
 
 @bot.command(help="Skip current song")
