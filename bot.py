@@ -1755,13 +1755,20 @@ except OSError:
 # set kar do, code change ki zaroorat nahi.
 # Format chain (Umair, 2026-12-19): formats ek ek karke isi tartib
 # mein try honge, har step log mein nazar aayega:
-#   1. bestaudio/best
-#   2. bestaudio[ext=m4a]/bestaudio/best
-#   3. bestaudio[ext=webm]/bestaudio/best
-#   4. 140/251/250/249/18/bestaudio/best
-#   5. best*[acodec!=none]
-#   6. best
-#   7. yt-dlp default (format selector hata kar)
+#   1. bestaudio[ext=mp3]/bestaudio/best   (MP3 pehle, Umair ki demand)
+#   2. bestaudio/best
+#   3. bestaudio[ext=m4a]/bestaudio/best
+#   4. bestaudio[ext=webm]/bestaudio/best
+#   5. 140/251/250/249/18/bestaudio/best
+#   6. best*[acodec!=none]
+#   7. best
+#   8. yt-dlp default (format selector hata kar)
+# Note: YouTube asal mein MP3 format deta hi nahi (m4a/webm/opus
+# deta hai), is liye step 1 par MP3 na mile to usi selector ke
+# andar bestaudio/best chal jayega, extra retry/wait nahi lagega.
+# Jahan MP3 mile (masalan kuch SoundCloud tracks) wahan MP3 hi
+# select hoga. Discord voice mein awaz waisi hi chalegi chahe
+# source mp3 ho ya m4a/webm, ffmpeg decode kar leta hai.
 # Agla format sirf "Requested format is not available" error par
 # try hoga. Doosre errors (bot verification, 429, network,
 # unavailable video) par format fallback nahi chalega, taake
@@ -1770,6 +1777,7 @@ except OSError:
 # to saare formats fail honge aur JioSaavn/SoundCloud fallback
 # chalega, image kabhi song ban kar nahi chalegi.
 YTDL_FORMAT_CHAIN = [
+    "bestaudio[ext=mp3]/bestaudio/best",
     "bestaudio/best",
     "bestaudio[ext=m4a]/bestaudio/best",
     "bestaudio[ext=webm]/bestaudio/best",
