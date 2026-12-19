@@ -1777,10 +1777,7 @@ except OSError:
 # to saare formats fail honge aur JioSaavn/SoundCloud fallback
 # chalega, image kabhi song ban kar nahi chalegi.
 YTDL_FORMAT_CHAIN = [
-    "bestaudio[ext=mp3]/bestaudio/best",
-    "bestaudio/best",
-    "bestaudio[ext=m4a]/bestaudio/best",
-    "bestaudio[ext=webm]/bestaudio/best",
+    "bestaudio/best*[acodec!=none]/best",
     "140/251/250/249/18/bestaudio/best",
     "best*[acodec!=none]",
     "best",
@@ -2676,6 +2673,10 @@ def _fetch_youtube_exact(query: str) -> dict:
                 raise _youtube_block_error(
                     e, fallback_query=fallback_query) from e
             last_err = e
+            if _is_format_unavailable_error(e):
+                # Host/IP masla: agle candidates bhi wahi fail honge,
+                # waqt zaya na karo, seedha fallback_query se JioSaavn.
+                break
             continue
         print(f"YouTube exact search {query!r} -> {track.get('title')!r} "
               f"score={_score_youtube_entry(query, candidate, rank):.1f}", flush=True)
