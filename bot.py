@@ -1724,7 +1724,7 @@ MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 48)))
 MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 300)))  # 300x20ms = 6s
 MUSIC_PREBUFFER_PACKETS = max(0, min(MUSIC_BUFFER_PACKETS,
-                                     _env_int("MUSIC_PREBUFFER_PACKETS", 35)))  # 0.7s: awaz jaldi, buffer peeche bharta rahega
+                                     _env_int("MUSIC_PREBUFFER_PACKETS", 25)))  # 0.5s: awaz jaldi, buffer peeche bharta rahega
 _music_starting: set[int] = set()          # guilds jahan song prebuffer ho raha hai
 _music_start_tasks: dict[int, asyncio.Task] = {}
 # Speed (Umair, 2026-12-18): network wala kaam (API/JioSaavn/oEmbed/
@@ -1753,11 +1753,21 @@ except OSError:
 # IPv4 setting se fallback karega (verification/429 par kabhi nahi,
 # wo bypass hoga). Rollback chahiye to env MUSIC_SOURCE_ADDRESS=0.0.0.0
 # set kar do, code change ki zaroorat nahi.
-YTDL_OPTS = {"format": "bestaudio[abr<=96]/bestaudio/best", "noplaylist": True,
+# Format (Umair, 2026-12-19): pehle bestaudio/best (96kbps wali purani
+# cap nahi, available best audio milega). Agar sirf "Requested format
+# is not available" error aaye to _ytdlp_extract khud pehle "best",
+# phir yt-dlp default format (format selector hata kar) try karega.
+# Doosre errors (bot verification, 429, network, unavailable video)
+# par format fallback nahi chalega, taake unnecessary retries na hon.
+# Agar YouTube sirf image/storyboard de (koi audio format hi na ho)
+# to _track_from_info use reject karke JioSaavn/SoundCloud fallback
+# chalega, image kabhi song ban kar nahi chalegi.
+YTDL_OPTS = {"format": "bestaudio/best",
+             "noplaylist": True,
              "quiet": True, "default_search": "ytsearch1",
              "retries": 1,
              "fragment_retries": 1, "extractor_retries": 0,
-             "socket_timeout": 10}
+             "socket_timeout": 8}
 _MUSIC_SOURCE_ADDRESS = os.environ.get("MUSIC_SOURCE_ADDRESS", "").strip()
 if _MUSIC_SOURCE_ADDRESS:
     YTDL_OPTS["source_address"] = _MUSIC_SOURCE_ADDRESS
@@ -2256,13 +2266,17 @@ def _is_network_error(err) -> bool:
     return any(marker in text for marker in _NETWORK_ERROR_MARKERS)
 
 
-def _ytdlp_extract(target: str, opts: dict):
-    """yt-dlp extraction, default network rasta pehle.
+def _is_format_unavailable_error(err) -> bool:
+    return "requested format is not available" in str(err or "").lower()
+
+
+def _ytdlp_extract_once(target: str, opts: dict):
+    """Ek yt-dlp extraction, default network rasta pehle.
 
     Network error aaye aur opts mein source_address na ho to ek baar
     source_address="0.0.0.0" (purani IPv4 setting) se fallback.
     Verification/429 ya video unavailable jaisay error par koi
-    fallback nahi, error seedha wapas jayega.
+    network fallback nahi, error seedha wapas jayega.
     """
     global _ytdlp_ipv4_fallback_ok
     with _ytdlp_route_lock:
@@ -2286,6 +2300,39 @@ def _ytdlp_extract(target: str, opts: dict):
         print("IPv4 fallback route works; using it until restart",
               flush=True)
         return info
+
+
+def _ytdlp_extract(target: str, opts: dict):
+    """yt-dlp extraction with automatic format fallback.
+
+    Pehle opts wala format (aam tor par bestaudio/best). Sirf
+    "Requested format is not available" par pehle "best", phir
+    yt-dlp default format (format selector hata kar) try hoga.
+    Har try mein network fallback (_ytdlp_extract_once) waisa hi
+    rahega. Doosre errors par koi extra try nahi.
+    """
+    try:
+        return _ytdlp_extract_once(target, opts)
+    except Exception as e:  # noqa: BLE001
+        if "format" not in opts or not _is_format_unavailable_error(e):
+            raise
+        last_err = e
+    alternatives = []
+    if opts.get("format") != "best":
+        alternatives.append({**opts, "format": "best"})
+    alternatives.append({k: v for k, v in opts.items() if k != "format"})
+    for alt_opts in alternatives:
+        label = alt_opts.get("format", "yt-dlp default")
+        print(f"Requested format is not available; "
+              f"retrying with format={label}", flush=True)
+        try:
+            return _ytdlp_extract_once(target, alt_opts)
+        except Exception as e:  # noqa: BLE001
+            if not _is_format_unavailable_error(e):
+                raise
+            last_err = e
+    raise last_err
+
 
 def _score_youtube_entry(query: str, entry: dict, rank: int = 0) -> float:
     """Rank YouTube results like a listener expects: exact title/artist first.
@@ -2459,16 +2506,55 @@ def _youtube_data_api_search(variant: str) -> list:
 
 
 def _track_from_info(info: dict, query: str) -> dict:
-    url = info.get("url")
-    if not url:
-        formats = [f for f in (info.get("formats") or []) if f.get("url")
-                   and f.get("acodec") not in (None, "none")]
-        if not formats:
-            raise RuntimeError("no playable audio url")
-        url = max(formats, key=lambda f: f.get("abr") or f.get("tbr") or 0)["url"]
-    return {"title": info.get("title", query), "url": url,
+    # Jo format source de, wahi accept (Umair, 2026-12-19): sirf-audio
+    # ho ya combined video+audio, dono chalenge (ffmpeg -vn audio nikal
+    # lega). Sirf ek shart: format mein audio ho. Image/storyboard
+    # (acodec none, sb* id, mhtml/jpg ext) kabhi song nahi banegi;
+    # waisa hi mile to error, caller JioSaavn/SoundCloud fallback
+    # chalaye ga.
+    def _playable(fmt) -> bool:
+        if not isinstance(fmt, dict) or not fmt.get("url"):
+            return False
+        if fmt.get("acodec") == "none":
+            return False
+        if str(fmt.get("format_id") or "").startswith("sb"):
+            return False
+        if str(fmt.get("ext") or "").lower() in (
+                "jpg", "jpeg", "png", "webp", "gif", "mhtml"):
+            return False
+        if str(fmt.get("protocol") or "").lower() == "mhtml":
+            return False
+        return True
+
+    def _audio_only(fmt) -> bool:
+        return fmt.get("vcodec") in (None, "none")
+
+    candidates = [f for f in (info.get("requested_formats") or [])
+                  if _playable(f)]
+    if not candidates and _playable(info):
+        # yt-dlp ne jo format chuna hai wahi lo (SoundCloud waghera par
+        # purana behaviour bilkul waisa hi rahe).
+        candidates = [info]
+    if not candidates:
+        candidates = [f for f in (info.get("formats") or [])
+                      if _playable(f)]
+    if not candidates:
+        raise RuntimeError("no playable audio url")
+    audio_only = [f for f in candidates if _audio_only(f)]
+    if audio_only:
+        # Sirf-audio formats mein sab se achhi bitrate wali.
+        chosen = max(audio_only,
+                     key=lambda f: f.get("abr") or f.get("tbr") or 0)
+    else:
+        # Sirf combined format mila: sab se chhoti height/bitrate wali
+        # lo, audio wahi hai, host ki bandwidth/CPU bachegi.
+        chosen = min(candidates,
+                     key=lambda f: (f.get("height") or 9999,
+                                    f.get("tbr") or f.get("abr") or 9999))
+    return {"title": info.get("title", query), "url": chosen["url"],
             "webpage": info.get("webpage_url", ""), "duration": info.get("duration"),
-            "http_headers": info.get("http_headers") or {}}
+            "http_headers": (chosen.get("http_headers")
+                             or info.get("http_headers") or {})}
 
 def _fetch_youtube_exact(query: str) -> dict:
     """Search YouTube, rank 10 results, return exact best.
@@ -2507,7 +2593,11 @@ def _fetch_youtube_exact(query: str) -> dict:
     for variant in variants if not entries else []:
         try:
             # Flat search first: rank metadata fast, extract only the winner.
-            flat_opts = {**YTDL_OPTS, "extract_flat": "in_playlist"}
+            # Format selector flat search mein kaam ka nahi, hata kar
+            # search halki/tez rakho; winner par poora format lagega.
+            flat_opts = {k: v for k, v in YTDL_OPTS.items()
+                         if k != "format"}
+            flat_opts["extract_flat"] = "in_playlist"
             info = _ytdlp_extract(f"ytsearch10:{variant}", flat_opts)
         except Exception as e:  # noqa: BLE001
             if _is_youtube_block_error(e):
@@ -2622,7 +2712,8 @@ def _fetch_soundcloud(query: str) -> dict:
     Match gate: query ke kam az kam aadhe lafz title/uploader mein
     hon, warna bilkul alag song nahi chalega.
     """
-    flat_opts = {**YTDL_OPTS, "extract_flat": True}
+    flat_opts = {k: v for k, v in YTDL_OPTS.items() if k != "format"}
+    flat_opts["extract_flat"] = True
     info = _ytdlp_extract(f"scsearch10:{query}", flat_opts)
     entries = [e for e in (info or {}).get("entries") or [] if e]
     if not entries:
