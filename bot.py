@@ -1247,9 +1247,166 @@ async def _send_spam_warning(message, description: str) -> None:
         pass
 
 
+
+# ---------------- server approval (owner only) ----------------
+# Naya server bot add kar sakta hai, lekin jab tak owner approve na kare
+# bot wahan kaam nahi karega. Approved list remote archive mein rehti hai
+# taake redeploy par khatam na ho. Pehli dafa list khaali ho to jin
+# servers mein bot pehle se hai wo approved maan liye jate hain.
+_approved_guilds = set()
+_approved_loaded = False
+_app_owner_id = None
+_approval_notice_at = {}
+
+
+def _approved_url(path=""):
+    url = f"{FIREBASE_DATABASE_URL}/approved_guilds{path}.json"
+    if FIREBASE_ID_TOKEN:
+        url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+    return url
+
+
+async def _load_approved_guilds():
+    global _approved_loaded
+    if _approved_loaded:
+        return
+    _approved_loaded = True
+    if not FIREBASE_DATABASE_URL:
+        _approved_guilds.update(g.id for g in bot.guilds)
+        print("Approval list: remote store nahi, mojooda servers approved")
+        return
+    try:
+        session = _http_session()
+        async with session.get(
+                _approved_url(),
+                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            data = await resp.json()
+        if isinstance(data, dict) and data:
+            _approved_guilds.update(
+                int(k) for k, v in data.items() if v and str(k).isdigit())
+            print(f"Approval list loaded: {len(_approved_guilds)} servers")
+            return
+        # Pehli dafa: mojooda servers approved, naye approval maangenge.
+        _approved_guilds.update(g.id for g in bot.guilds)
+        async with session.put(
+                _approved_url(),
+                json={str(g.id): True for g in bot.guilds},
+                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            await resp.read()
+        print(f"Approval list seeded: {len(_approved_guilds)} servers")
+    except Exception as e:  # noqa: BLE001
+        print(f"Approval list load error: {type(e).__name__}", flush=True)
+        if not _approved_guilds:
+            _approved_guilds.update(g.id for g in bot.guilds)
+
+
+async def _save_approved_guild(guild_id, approved):
+    if not FIREBASE_DATABASE_URL:
+        return
+    try:
+        session = _http_session()
+        async with session.put(
+                _approved_url(f"/{int(guild_id)}"),
+                json=bool(approved),
+                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            await resp.read()
+    except Exception as e:  # noqa: BLE001
+        print(f"Approval save error: {type(e).__name__}", flush=True)
+
+
+async def _is_app_owner(user_id):
+    global _app_owner_id
+    if _app_owner_id is None:
+        try:
+            info = await bot.application_info()
+            owner = getattr(info, "owner", None)
+            _app_owner_id = getattr(owner, "id", None)
+        except Exception:  # noqa: BLE001
+            _app_owner_id = 0
+    return bool(_app_owner_id) and int(user_id) == int(_app_owner_id)
+
+
+def _guild_approved(guild_id):
+    return int(guild_id) in _approved_guilds
+
+
+@bot.command(name="approve", hidden=True, help="Owner only")
+async def approve_server(ctx, guild_id: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    target = None
+    if guild_id.strip().isdigit():
+        target = int(guild_id.strip())
+    elif ctx.guild:
+        target = ctx.guild.id
+    if not target:
+        await ctx.send("Use `!approve` in the server, or `!approve <server ID>`.")
+        return
+    _approved_guilds.add(target)
+    await _save_approved_guild(target, True)
+    guild = bot.get_guild(target)
+    await ctx.send(f"✅ Approved: **{guild.name if guild else target}** (`{target}`)")
+
+
+@bot.command(name="unapprove", hidden=True, help="Owner only")
+async def unapprove_server(ctx, guild_id: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    target = None
+    if guild_id.strip().isdigit():
+        target = int(guild_id.strip())
+    elif ctx.guild:
+        target = ctx.guild.id
+    if not target:
+        await ctx.send("Use `!unapprove` in the server, or `!unapprove <server ID>`.")
+        return
+    _approved_guilds.discard(target)
+    await _save_approved_guild(target, False)
+    guild = bot.get_guild(target)
+    await ctx.send(f"🚫 Approval removed: **{guild.name if guild else target}** (`{target}`)")
+
+
+@bot.command(name="approved", hidden=True, help="Owner only")
+async def approved_servers(ctx):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    lines = []
+    for gid in sorted(_approved_guilds):
+        guild = bot.get_guild(gid)
+        lines.append(f"• {guild.name if guild else 'Unknown'} (`{gid}`)")
+    pending = [g for g in bot.guilds if g.id not in _approved_guilds]
+    text = "**Approved servers**\n" + ("\n".join(lines) or "None")
+    if pending:
+        text += "\n\n**Pending approval**\n" + "\n".join(
+            f"• {g.name} (`{g.id}`)" for g in pending)
+    await ctx.send(text[:1900])
+
+
+@bot.event
+async def on_guild_join(guild):
+    await _load_approved_guilds()
+    if _guild_approved(guild.id):
+        return
+    print(f"New server pending approval: {guild.name} ({guild.id})")
+    ch = guild.system_channel
+    if ch is None:
+        ch = next((c for c in guild.text_channels
+                   if guild.me and c.permissions_for(guild.me).send_messages),
+                  None)
+    if ch is not None:
+        try:
+            await ch.send(
+                "👋 Thanks for adding **Enigma Bot**!\n"
+                "This server is **pending owner approval**. "
+                "The bot will start working here once the owner approves it.")
+        except discord.HTTPException:
+            pass
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
+    await _load_approved_guilds()
     await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
 
 
@@ -1273,6 +1430,8 @@ def welcome_channel(guild: discord.Guild):
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    if not _guild_approved(member.guild.id):
+        return
     ch = welcome_channel(member.guild)
     if not ch:
         return
@@ -1293,6 +1452,8 @@ async def on_member_join(member: discord.Member):
 @bot.event
 async def on_member_remove(member: discord.Member):
     _dm_allowed_users.pop(member.id, None)
+    if not _guild_approved(member.guild.id):
+        return
     ch = welcome_channel(member.guild)
     if ch:
         try:
@@ -1346,6 +1507,24 @@ async def on_message(message: discord.Message):
                 try:
                     await message.reply(
                         f"⚠️ AI chat is disabled in DM. Use `{PREFIX}ask <message>` in a server.",
+                        allowed_mentions=NO_PING, mention_author=False)
+                except discord.HTTPException:
+                    pass
+        return
+    if not _guild_approved(message.guild.id):
+        # Owner approve/unapprove kar sakta hai, baqi sab band hai.
+        _cmd = message.content.strip().lower()
+        if _cmd.startswith((f"{PREFIX}approve", f"{PREFIX}unapprove",
+                            f"{PREFIX}approved")):
+            await bot.process_commands(message)
+        elif _cmd.startswith(PREFIX):
+            _last = _approval_notice_at.get(message.guild.id, 0)
+            if time.time() - _last > 3600:
+                _approval_notice_at[message.guild.id] = time.time()
+                try:
+                    await message.reply(
+                        "⏳ This server is pending owner approval. "
+                        "Enigma Bot will work here once approved.",
                         allowed_mentions=NO_PING, mention_author=False)
                 except discord.HTTPException:
                     pass
