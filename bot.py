@@ -4286,6 +4286,15 @@ async def _play_next_async(guild: discord.Guild):
             now_playing.pop(guild.id, None)
             return
         track = queues[guild.id].popleft()
+        if track.get("_lazy"):
+            try:
+                _resolved = await fetch_track(track["webpage_url"])
+                _resolved["title"] = track["title"]
+                track = _resolved
+            except Exception as _e:  # noqa: BLE001
+                print(f"Playlist song failed {track.get('title')!r}: {_e}",
+                      flush=True)
+                continue
         now_playing[guild.id] = track
         ffmpeg_exe = _ffmpeg_exe()
         # Channel bitrate se zyada opus bhejna Discord drop/clamp kar sakta
@@ -4803,6 +4812,29 @@ async def ensure_voice(ctx) -> bool:
         return True
 
 
+def _fetch_playlist(query: str):
+    """Playlist link se saaray songs ki list (title + link) lao.
+    Sirf naam/link ate hain, audio har song ke time par ayega,
+    is liye load nahi parta."""
+    opts = dict(YTDL_OPTS)
+    opts.update({"noplaylist": False, "extract_flat": "in_playlist",
+                 "playlistend": MAX_QUEUE})
+    opts.pop("format", None)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(query, download=False)
+    tracks = []
+    for e in (info or {}).get("entries") or []:
+        if not e:
+            continue
+        vid = e.get("id")
+        url = e.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+        if not url:
+            continue
+        tracks.append({"title": str(e.get("title") or "Unknown title")[:200],
+                       "webpage_url": url, "url": url, "_lazy": True})
+    return str((info or {}).get("title") or "Playlist"), tracks
+
+
 @bot.command(help="Play a song by name or YouTube link")
 @commands.guild_only()
 async def play(ctx, *, query: str):
@@ -4820,6 +4852,33 @@ async def play(ctx, *, query: str):
     # tab ja kar awaz aati thi. Ab search ke sath hi bot voice mein
     # aata hai aur song stream se foran bajta hai (buffer sath hai;
     # stream fail ho to download fallback khud chalega).
+    if "list=" in query or "/playlist" in query:
+        voice_task = asyncio.ensure_future(ensure_voice(ctx))
+        try:
+            _pl_title, _pl_tracks = await asyncio.get_running_loop().run_in_executor(
+                _music_io_executor, _fetch_playlist, query)
+        except Exception as _e:  # noqa: BLE001
+            print(f"Playlist fetch failed: {_e}", flush=True)
+            _pl_title, _pl_tracks = "Playlist", []
+        if not await voice_task:
+            return
+        if not _pl_tracks:
+            await _send_music_embed(ctx, "Playlist Not Found",
+                "Playlist could not be loaded. Please check the link.")
+            return
+        _room = MAX_QUEUE - len(queues[ctx.guild.id])
+        _added = _pl_tracks[:max(0, _room)]
+        queues[ctx.guild.id].extend(_added)
+        _lines = [f"**{discord.utils.escape_markdown(_pl_title)[:120]}** — "
+                  f"{len(_added)} song(s) added to the queue."]
+        _lines += [f"{i}. {discord.utils.escape_markdown(t['title'])[:120]}"
+                   for i, t in enumerate(_added[:20], 1)]
+        if len(_added) > 20:
+            _lines.append(f"…and {len(_added) - 20} more. Use `{PREFIX}queue` to see all.")
+        await _send_music_embed(ctx, "🎵 Playlist Added", "\n".join(_lines))
+        if not (ctx.voice_client.is_playing() or ctx.voice_client.is_paused()):
+            play_next(ctx.guild)
+        return
     voice_task = asyncio.ensure_future(ensure_voice(ctx))
     fetch_task = asyncio.ensure_future(fetch_track(query))
     voice_ok, track = await asyncio.gather(
