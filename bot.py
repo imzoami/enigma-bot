@@ -36,6 +36,7 @@ import queue as _queue
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1382,9 +1383,134 @@ async def approved_servers(ctx):
     await ctx.send(text[:1900])
 
 
+
+# ---------------- blocked users (owner only) ----------------
+_blocked_users = set()
+_blocked_loaded = False
+
+
+def _blocked_url(path=""):
+    url = f"{FIREBASE_DATABASE_URL}/blocked_users{path}.json"
+    if FIREBASE_ID_TOKEN:
+        url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+    return url
+
+
+async def _load_blocked_users():
+    global _blocked_loaded
+    if _blocked_loaded:
+        return
+    _blocked_loaded = True
+    if not FIREBASE_DATABASE_URL:
+        return
+    try:
+        session = _http_session()
+        async with session.get(
+                _blocked_url(),
+                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            data = await resp.json()
+        if isinstance(data, dict):
+            _blocked_users.update(
+                int(k) for k, v in data.items() if v and str(k).isdigit())
+        print(f"Blocked users loaded: {len(_blocked_users)}")
+    except Exception as e:  # noqa: BLE001
+        print(f"Blocked users load error: {type(e).__name__}", flush=True)
+
+
+async def _save_blocked_user(user_id, blocked):
+    if not FIREBASE_DATABASE_URL:
+        return
+    try:
+        session = _http_session()
+        async with session.put(
+                _blocked_url(f"/{int(user_id)}"), json=bool(blocked),
+                timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            await resp.read()
+    except Exception as e:  # noqa: BLE001
+        print(f"Blocked user save error: {type(e).__name__}", flush=True)
+
+
+@bot.command(name="block", hidden=True, help="Owner only")
+async def block_user(ctx, user_id: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    if not user_id.strip().isdigit():
+        await ctx.send("Use `!block <user ID>`.")
+        return
+    _blocked_users.add(int(user_id.strip()))
+    await _save_blocked_user(int(user_id.strip()), True)
+    await ctx.send(f"🚫 Blocked user `{user_id.strip()}`")
+
+
+@bot.command(name="unblock", hidden=True, help="Owner only")
+async def unblock_user(ctx, user_id: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    if not user_id.strip().isdigit():
+        await ctx.send("Use `!unblock <user ID>`.")
+        return
+    _blocked_users.discard(int(user_id.strip()))
+    await _save_blocked_user(int(user_id.strip()), False)
+    await ctx.send(f"✅ Unblocked user `{user_id.strip()}`")
+
+
+@bot.command(name="restart", hidden=True, help="Owner only")
+async def restart_bot(ctx):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    await ctx.send("🔄 Restarting Enigma Bot...")
+    print("Owner restart requested", flush=True)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+
+# ---------------- owner dashboard status heartbeat ----------------
+_STATUS_TOPIC = os.environ.get("STATUS_TOPIC", "enigma-status-2180d2b601dc52b8")
+_BOT_STARTED_AT = time.time()
+
+
+async def _status_heartbeat():
+    """Har 30s owner dashboard ke liye status/load bhejo."""
+    while True:
+        try:
+            ram_mb = 0
+            try:
+                for line in open("/proc/self/status"):
+                    if line.startswith("VmRSS:"):
+                        ram_mb = int(line.split()[1]) // 1024
+                        break
+            except Exception:
+                pass
+            payload = {
+                "type": "bot_status",
+                "ts": int(time.time()),
+                "online": True,
+                "guilds": len(bot.guilds),
+                "approved": len(_approved_guilds),
+                "blocked_users": len(_blocked_users),
+                "voice": sum(1 for vc in bot.voice_clients if vc.is_connected()),
+                "ram_mb": ram_mb,
+                "uptime_s": int(time.time() - _BOT_STARTED_AT),
+                "latency_ms": round(bot.latency * 1000) if bot.latency else 0,
+            }
+            session = _http_session()
+            async with session.post(
+                    f"https://ntfy.adminforge.de/{_STATUS_TOPIC}",
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                await resp.read()
+        except Exception as e:  # noqa: BLE001
+            print(f"Status heartbeat error: {type(e).__name__}", flush=True)
+        await asyncio.sleep(30)
+
+
 @bot.event
 async def on_guild_join(guild):
     await _load_approved_guilds()
+    await _load_blocked_users()
+    if not getattr(bot, "_heartbeat_started", False):
+        bot._heartbeat_started = True
+        asyncio.ensure_future(_status_heartbeat())
     if _guild_approved(guild.id):
         return
     print(f"New server pending approval: {guild.name} ({guild.id})")
@@ -1466,6 +1592,8 @@ async def on_member_remove(member: discord.Member):
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
+        return
+    if message.author.id in _blocked_users:
         return
     if not message.guild:
         # DM is personal: no spam-word deletion here.
