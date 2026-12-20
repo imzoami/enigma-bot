@@ -1486,6 +1486,8 @@ async def _status_heartbeat():
                 "ts": int(time.time()),
                 "online": True,
                 "guilds": len(bot.guilds),
+                "guild_ids": [str(g.id) for g in bot.guilds],
+                "approved_ids": sorted(str(x) for x in _approved_guilds),
                 "approved": len(_approved_guilds),
                 "blocked_users": len(_blocked_users),
                 "voice": sum(1 for vc in bot.voice_clients if vc.is_connected()),
