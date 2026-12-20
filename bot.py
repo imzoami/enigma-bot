@@ -1641,7 +1641,6 @@ async def on_guild_join(guild):
             pass
 
 
-@bot.event
 def _audit_guild_permissions(guild):
     """Kisi server mein bot ki permission kam ho to console mein
     saaf error line aye (Umair, 2026-12-20)."""
@@ -1665,6 +1664,7 @@ def _audit_guild_permissions(guild):
         print(f"Permissions OK guild={guild.id} ({guild.name})", flush=True)
 
 
+@bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
     await _load_approved_guilds()
