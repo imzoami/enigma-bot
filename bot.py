@@ -1508,9 +1508,6 @@ async def _status_heartbeat():
 async def on_guild_join(guild):
     await _load_approved_guilds()
     await _load_blocked_users()
-    if not getattr(bot, "_heartbeat_started", False):
-        bot._heartbeat_started = True
-        asyncio.ensure_future(_status_heartbeat())
     if _guild_approved(guild.id):
         return
     print(f"New server pending approval: {guild.name} ({guild.id})")
@@ -1533,6 +1530,10 @@ async def on_guild_join(guild):
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
     await _load_approved_guilds()
+    await _load_blocked_users()
+    if not getattr(bot, "_heartbeat_started", False):
+        bot._heartbeat_started = True
+        asyncio.ensure_future(_status_heartbeat())
     await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
 
 
