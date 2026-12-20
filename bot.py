@@ -1387,6 +1387,8 @@ async def approved_servers(ctx):
 # ---------------- blocked users (owner only) ----------------
 _blocked_users = set()
 _MAINTENANCE = {"on": False}
+_RECENT_COMMANDS = []
+_RECENT_ERRORS = []
 _blocked_loaded = False
 
 
@@ -1593,6 +1595,32 @@ async def _status_heartbeat():
                         break
             except Exception:
                 pass
+            _np = globals().get("now_playing", {})
+            _servers = []
+            for g in bot.guilds:
+                _perms = g.me.guild_permissions if g.me else None
+                _missing = []
+                if _perms:
+                    for _label, _ok in {
+                        "Manage Messages": _perms.manage_messages,
+                        "Timeout Members": _perms.moderate_members,
+                        "Connect": _perms.connect, "Speak": _perms.speak,
+                        "Send Messages": _perms.send_messages,
+                    }.items():
+                        if not _ok:
+                            _missing.append(_label)
+                _track = _np.get(g.id) or {}
+                _vc = g.voice_client
+                _servers.append({
+                    "id": str(g.id), "name": g.name,
+                    "members": g.member_count or 0,
+                    "approved": _guild_approved(g.id),
+                    "voice": bool(_vc and _vc.is_connected()),
+                    "playing": bool(_vc and _vc.is_playing()),
+                    "paused": bool(_vc and _vc.is_paused()),
+                    "song": str(_track.get("title", ""))[:120],
+                    "missing_permissions": _missing,
+                })
             payload = {
                 "type": "bot_status",
                 "ts": int(time.time()),
@@ -1606,6 +1634,10 @@ async def _status_heartbeat():
                 "ram_mb": ram_mb,
                 "uptime_s": int(time.time() - _BOT_STARTED_AT),
                 "latency_ms": round(bot.latency * 1000) if bot.latency else 0,
+                "maintenance": _MAINTENANCE["on"],
+                "servers": _servers,
+                "recent_commands": _RECENT_COMMANDS[-15:],
+                "recent_errors": _RECENT_ERRORS[-10:],
             }
             session = _http_session()
             async with session.post(
@@ -1615,7 +1647,7 @@ async def _status_heartbeat():
                 await resp.read()
         except Exception as e:  # noqa: BLE001
             print(f"Status heartbeat error: {type(e).__name__}", flush=True)
-        await asyncio.sleep(30)
+        await asyncio.sleep(10)
 
 
 @bot.event
@@ -1730,6 +1762,17 @@ async def on_member_remove(member: discord.Member):
 
 
 # ---------------- anti-spam ----------------
+@bot.event
+async def on_command_completion(ctx):
+    _RECENT_COMMANDS.append({
+        "cmd": ctx.command.name if ctx.command else "?",
+        "guild": ctx.guild.name if ctx.guild else "DM",
+        "user": str(ctx.author.display_name)[:40],
+        "ts": int(time.time()),
+    })
+    del _RECENT_COMMANDS[:-30]
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
@@ -5968,6 +6011,12 @@ async def help(ctx):
 
 @bot.event
 async def on_command_error(ctx, error):
+    _RECENT_ERRORS.append({
+        "error": f"{type(error).__name__}: {error}"[:160],
+        "guild": ctx.guild.name if ctx.guild else "DM",
+        "ts": int(time.time()),
+    })
+    del _RECENT_ERRORS[:-20]
     # Wrong-use / permission / DM: har command par clear English warning,
     # bot chup nahi rahega. Unknown command sirf tab warn hoga jab wo
     # hamari command se milti-julti ho, taake dusre bots ki !commands
