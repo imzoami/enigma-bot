@@ -1386,6 +1386,7 @@ async def approved_servers(ctx):
 
 # ---------------- blocked users (owner only) ----------------
 _blocked_users = set()
+_MAINTENANCE = {"on": False}
 _blocked_loaded = False
 
 
@@ -1463,6 +1464,117 @@ async def restart_bot(ctx):
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+@bot.command(name="maintenance", hidden=True, help="Owner only")
+async def maintenance_cmd(ctx, mode: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    _MAINTENANCE["on"] = mode.strip().lower() in ("on", "1", "yes")
+    await ctx.send("🛠️ Maintenance mode " + ("ON — bot replies only to the owner."
+                    if _MAINTENANCE["on"] else "OFF — bot is back for everyone."))
+
+
+@bot.command(name="stopall", hidden=True, help="Owner only")
+async def stop_all_music(ctx):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    n = 0
+    for vc in list(bot.voice_clients):
+        try:
+            vc.stop(); await vc.disconnect(force=True); n += 1
+        except Exception:  # noqa: BLE001
+            pass
+    await ctx.send(f"⏹️ Music stopped and voice left in {n} server(s).")
+
+
+@bot.command(name="say", hidden=True, help="Owner only")
+async def owner_say(ctx, channel_id: str = "", *, text: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    ch = bot.get_channel(int(channel_id)) if channel_id.strip().isdigit() else None
+    if not ch or not text.strip():
+        await ctx.send("Use `!say <channel ID> <message>`.")
+        return
+    await ch.send(text.strip()[:1900])
+    await ctx.send("✅ Message sent.")
+
+
+@bot.command(name="send", hidden=True, help="Owner only")
+async def owner_send_all(ctx, *, text: str = ""):
+    """!send <call link ya message>: sirf usi server ke active/related
+    channels (call, link, announce, general, chat, main) mein bhejo
+    jis server mein command mili. Sirf owner; bot ko Send Messages
+    permission chahiye."""
+    if not await _is_app_owner(ctx.author.id):
+        return
+    if not text.strip():
+        await ctx.send("Use `!send <call link or message>`.")
+        return
+    keys = ("call", "link", "announce", "general", "chat", "main")
+    sent, failed = 0, 0
+    if not ctx.guild:
+        await ctx.send("Use `!send` inside a server.")
+        return
+    for guild in [ctx.guild]:
+        targets = []
+        for ch in guild.text_channels:
+            perms = ch.permissions_for(guild.me)
+            if not (perms.view_channel and perms.send_messages):
+                continue
+            if any(k in ch.name.lower() for k in keys):
+                targets.append(ch)
+        if not targets:  # related channel na mile to pehla sendable channel
+            for ch in guild.text_channels:
+                perms = ch.permissions_for(guild.me)
+                if perms.view_channel and perms.send_messages:
+                    targets = [ch]
+                    break
+        for ch in targets:
+            try:
+                await ch.send(text.strip()[:1900])
+                sent += 1
+            except discord.HTTPException:
+                failed += 1
+    await ctx.send(f"📣 Sent to {sent} channel(s)" +
+                   (f", {failed} failed." if failed else "."))
+
+
+@bot.command(name="dmuser", hidden=True, help="Owner only")
+async def owner_dm(ctx, user_id: str = "", *, text: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    user = bot.get_user(int(user_id)) if user_id.strip().isdigit() else None
+    if not user or not text.strip():
+        await ctx.send("Use `!dmuser <user ID> <message>`.")
+        return
+    try:
+        await user.send(text.strip()[:1900])
+        await ctx.send("✅ DM sent.")
+    except discord.HTTPException:
+        await ctx.send("⚠️ DM could not be sent (user DMs may be closed).")
+
+
+@bot.command(name="presence", hidden=True, help="Owner only")
+async def owner_presence(ctx, *, text: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    label = text.strip()[:100] or "!help | moderation"
+    await bot.change_presence(activity=discord.Game(name=label))
+    await ctx.send(f"✅ Presence set: `{label}`")
+
+
+@bot.command(name="leaveserver", hidden=True, help="Owner only")
+async def owner_leave(ctx, guild_id: str = ""):
+    if not await _is_app_owner(ctx.author.id):
+        return
+    g = bot.get_guild(int(guild_id)) if guild_id.strip().isdigit() else None
+    if not g:
+        await ctx.send("Use `!leaveserver <server ID>` with a server the bot is in.")
+        return
+    name = g.name
+    await g.leave()
+    await ctx.send(f"👋 Left server **{name}**.")
+
+
 
 # ---------------- owner dashboard status heartbeat ----------------
 _STATUS_TOPIC = os.environ.get("STATUS_TOPIC", "enigma-status-2180d2b601dc52b8")
@@ -1508,6 +1620,7 @@ async def _status_heartbeat():
 
 @bot.event
 async def on_guild_join(guild):
+    _audit_guild_permissions(guild)
     await _load_approved_guilds()
     await _load_blocked_users()
     if _guild_approved(guild.id):
@@ -1529,6 +1642,29 @@ async def on_guild_join(guild):
 
 
 @bot.event
+def _audit_guild_permissions(guild):
+    """Kisi server mein bot ki permission kam ho to console mein
+    saaf error line aye (Umair, 2026-12-20)."""
+    if not guild.me:
+        return
+    perms = guild.me.guild_permissions
+    needed = {
+        "View Channels": perms.view_channel,
+        "Send Messages": perms.send_messages,
+        "Manage Messages (delete spam)": perms.manage_messages,
+        "Timeout Members": perms.moderate_members,
+        "Connect (voice)": perms.connect,
+        "Speak (voice)": perms.speak,
+        "Embed Links": perms.embed_links,
+    }
+    missing = [k for k, ok in needed.items() if not ok]
+    if missing:
+        print(f"PERMISSION ERROR guild={guild.id} ({guild.name}): "
+              f"bot is missing: {', '.join(missing)}", flush=True)
+    else:
+        print(f"Permissions OK guild={guild.id} ({guild.name})", flush=True)
+
+
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
     await _load_approved_guilds()
@@ -1537,6 +1673,8 @@ async def on_ready():
         bot._heartbeat_started = True
         asyncio.ensure_future(_status_heartbeat())
     await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
+    for _g in bot.guilds:
+        _audit_guild_permissions(_g)
 
 
 # ---------------- welcome ----------------
@@ -1598,6 +1736,8 @@ async def on_message(message: discord.Message):
         return
     if message.author.id in _blocked_users:
         return
+    if _MAINTENANCE["on"] and not await _is_app_owner(message.author.id):
+        return  # maintenance mode: sirf owner ki command chalegi
     if not message.guild:
         # DM is personal: no spam-word deletion here.
         # Only members of a server where the bot is can DM it (Umair, 2026-12-17).
@@ -1673,9 +1813,11 @@ async def on_message(message: discord.Message):
             pass
         await _send_spam_warning(message, "⚠️ No spamming.")
         return
-    # Staff/hosts repeat call links and @everyone announcements on purpose:
-    # anti-spam (fast/repeat/invite) never deletes staff messages.
-    if isinstance(member, discord.Member) and not is_mod(member) and not is_staff(member):
+    # Staff/hosts call link repeat kar sakte hain, lekin same message
+    # repeat spam sab par lagega, staff par bhi (Umair, 2026-12-20).
+    _staff = isinstance(member, discord.Member) and (is_mod(member) or is_staff(member))
+    _is_link = "http://" in message.content or "https://" in message.content
+    if isinstance(member, discord.Member) and not (_staff and _is_link):
         now = time.time()
         spam_key = (message.guild.id, member.id)
         times = msg_times[spam_key]
@@ -1696,14 +1838,17 @@ async def on_message(message: discord.Message):
         if count >= 2 and not command_text and _pos in (2, 3):
             try:
                 await message.delete()
-            except discord.HTTPException:
-                pass
+                print(f"Repeat spam deleted guild={message.guild.id} "
+                      f"user={member.id} count={count}", flush=True)
+            except discord.HTTPException as e:
+                print(f"Repeat spam delete failed guild={message.guild.id} "
+                      f"user={member.id} count={count}: {e}", flush=True)
             return
 
         reason = None
-        if INVITE_RE.search(message.content):
+        if INVITE_RE.search(message.content) and not _staff:
             reason = "invite links are not allowed"
-        elif len(times) > SPAM_LIMIT:
+        elif len(times) > SPAM_LIMIT and not _staff:
             reason = "sending messages too fast"
         elif count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT:
             reason = "repeating the same message"
@@ -1715,13 +1860,16 @@ async def on_message(message: discord.Message):
                 pass
             await _send_spam_warning(
                 message, f"⚠️ Stop spamming ({reason}).")
-            if len(times) > SPAM_LIMIT + 3 or _round >= 3:
+            if (len(times) > SPAM_LIMIT + 3 and not _staff) or _round >= 3:
                 # heavy spam, ya teesra repeat cycle -> 1 minute timeout
                 try:
                     await member.timeout(discord.utils.utcnow() + timedelta(minutes=1),
                                          reason="Auto anti-spam")
-                except discord.HTTPException:
-                    pass
+                    print(f"Spam timeout applied guild={message.guild.id} "
+                          f"user={member.id}", flush=True)
+                except discord.HTTPException as e:
+                    print(f"Spam timeout failed guild={message.guild.id} "
+                          f"user={member.id}: {e}", flush=True)
             return
     if command_text:
         # "!" sign laga hai to command chalegi, AI reply nahi hoga —
