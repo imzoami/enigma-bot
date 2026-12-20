@@ -1111,7 +1111,7 @@ msg_times: dict[tuple, deque] = defaultdict(deque)  # (guild_id,user_id) -> time
 last_text: dict[tuple, tuple[str, int]] = {}         # (guild_id,user_id) -> (text,count)
 INVITE_RE = re.compile(r"(discord\.gg/|discord\.com/invite/)", re.I)
 SPAM_LIMIT, SPAM_WINDOW = 5, 5        # 5 messages in 5 seconds = spam
-REPEAT_LIMIT = 4                      # same message 4 times in a row = spam
+REPEAT_LIMIT = 4                      # same message 4th time = warning; duplicate copies delete, first stays
 
 
 def is_mod(member: discord.Member) -> bool:
@@ -1688,12 +1688,24 @@ async def on_message(message: discord.Message):
         count = count + 1 if text and text == prev else 1
         last_text[spam_key] = (text, count)
 
+        # Repeat cycle (Umair): har 4 same message mein pehla baki,
+        # baqi 3 delete, 4th par warning. Teesre cycle ke 4th par
+        # warning ke saath 1 minute timeout.
+        _pos = (count - 1) % REPEAT_LIMIT + 1
+        _round = (count - 1) // REPEAT_LIMIT + 1
+        if count >= 2 and not command_text and _pos in (2, 3):
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            return
+
         reason = None
         if INVITE_RE.search(message.content):
             reason = "invite links are not allowed"
         elif len(times) > SPAM_LIMIT:
             reason = "sending messages too fast"
-        elif count >= REPEAT_LIMIT:
+        elif count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT:
             reason = "repeating the same message"
 
         if reason:
@@ -1703,7 +1715,8 @@ async def on_message(message: discord.Message):
                 pass
             await _send_spam_warning(
                 message, f"⚠️ Stop spamming ({reason}).")
-            if len(times) > SPAM_LIMIT + 3:  # heavy spam -> 1 minute timeout
+            if len(times) > SPAM_LIMIT + 3 or _round >= 3:
+                # heavy spam, ya teesra repeat cycle -> 1 minute timeout
                 try:
                     await member.timeout(discord.utils.utcnow() + timedelta(minutes=1),
                                          reason="Auto anti-spam")
@@ -5830,6 +5843,8 @@ async def on_command_error(ctx, error):
         "ask": f"`{PREFIX}ask <message>`", "forgetme": f"`{PREFIX}forgetme`",
         "tone": f"`{PREFIX}tone list` / `{PREFIX}tone <name>` / `{PREFIX}tone delete <name>`",
         "ping": f"`{PREFIX}ping`", "help": f"`{PREFIX}help`",
+        "block": f"`{PREFIX}block <user ID>`", "unblock": f"`{PREFIX}unblock <user ID>`",
+        "approve": f"`{PREFIX}approve <server ID>`", "unapprove": f"`{PREFIX}unapprove <server ID>`",
     }
     cmd_name = getattr(getattr(ctx, "command", None), "name", None)
     if isinstance(error, commands.CommandNotFound):
@@ -5846,7 +5861,6 @@ async def on_command_error(ctx, error):
                 f"Did you mean `{PREFIX}{known[close[0]]}`? See `{PREFIX}help`.")
         cmd_name = known[close[0]]
     else:
-        print(f"Command error: {error!r}", flush=True)
         original = getattr(error, "original", None)
         if isinstance(original, discord.Forbidden):
             text = "🚫 I do not have permission to do that. Please check my role permissions."
