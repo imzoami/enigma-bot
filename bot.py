@@ -977,6 +977,44 @@ def _bare_play_command_text(rest: str):
     return command if command and command.startswith(f"{PREFIX}play") else None
 
 
+_delete_warned_at: dict = {}
+
+
+async def _safe_delete_message(message, what="spam") -> bool:
+    """Message delete karo; Missing Permissions (403/50013) par console
+    spam na ho. Bot ke paas Manage Messages na ho to ek hi baar (har 30
+    minute mein, per channel) saaf hint print hota hai. True = delete hua."""
+    guild = getattr(message, "guild", None)
+    channel = getattr(message, "channel", None)
+
+    def _warn_no_permission():
+        key = (getattr(guild, "id", 0), getattr(channel, "id", 0))
+        now = time.time()
+        if now - _delete_warned_at.get(key, 0) > 1800:
+            _delete_warned_at[key] = now
+            print(f"{what} delete skip: bot ke paas Manage Messages nahi "
+                  f"guild={key[0]} channel={key[1]} — role/channel "
+                  f"permission mein 'Manage Messages' on karo", flush=True)
+
+    try:
+        me = getattr(guild, "me", None)
+        if me is not None and channel is not None:
+            if not channel.permissions_for(me).manage_messages:
+                _warn_no_permission()
+                return False
+        await message.delete()
+        return True
+    except discord.NotFound:
+        return False  # message pehle hi delete ho chuka
+    except discord.Forbidden:
+        _warn_no_permission()
+        return False
+    except discord.HTTPException as e:
+        print(f"{what} delete failed guild={getattr(guild, 'id', 0)}: {e}",
+              flush=True)
+        return False
+
+
 def _prefixed_command_text(message: discord.Message):
     """Mention/display-name command ho to command text, warna None.
 
@@ -1850,10 +1888,7 @@ async def on_message(message: discord.Message):
     spam_word = find_spam_word(message.guild.id, message.content)
     if spam_word and not re.match(rf"{re.escape(PREFIX)}spamword(\s|$)",
                                   (command_text or message.content.strip()).lower()):
-        try:
-            await message.delete()
-        except discord.HTTPException:
-            pass
+        await _safe_delete_message(message, "Spam word")
         await _send_spam_warning(message, "⚠️ No spamming.")
         return
     # Staff/hosts call link repeat kar sakte hain, lekin same message
@@ -1879,13 +1914,9 @@ async def on_message(message: discord.Message):
         _pos = (count - 1) % REPEAT_LIMIT + 1
         _round = (count - 1) // REPEAT_LIMIT + 1
         if count >= 2 and not command_text and _pos in (2, 3):
-            try:
-                await message.delete()
+            if await _safe_delete_message(message, "Repeat spam"):
                 print(f"Repeat spam deleted guild={message.guild.id} "
                       f"user={member.id} count={count}", flush=True)
-            except discord.HTTPException as e:
-                print(f"Repeat spam delete failed guild={message.guild.id} "
-                      f"user={member.id} count={count}: {e}", flush=True)
             return
 
         reason = None
@@ -1897,10 +1928,7 @@ async def on_message(message: discord.Message):
             reason = "repeating the same message"
 
         if reason:
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
+            await _safe_delete_message(message, "Spam")
             await _send_spam_warning(
                 message, f"⚠️ Stop spamming ({reason}).")
             if (len(times) > SPAM_LIMIT + 3 and not _staff) or _round >= 3:
@@ -2231,6 +2259,19 @@ _voice_leaving: set[int] = set()           # auto/manual leave chal raha hai
 _music_loop = None                         # _after thread se play_next schedule karne ke liye
 MAX_QUEUE = 50
 MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
+# Fast start + tootne se bachao (Umair, 2026-12-20):
+# - Gaana foran STREAM se shuru hota hai (koi intezar nahi).
+# - Saath hi background mein poori file download hoti rehti hai
+#   (MUSIC_BACKGROUND_DOWNLOAD, default on). Stream toote to bot usi
+#   jagah se local file par switch ho jata hai, foran, bina atke.
+# - Download pehle wala mode (shuru mein dair, lekin kabhi nahi tootay):
+#   MUSIC_DOWNLOAD_FIRST=1. Lambe gaane (default 15 min se upar) stream hi.
+MUSIC_DOWNLOAD_FIRST = os.environ.get(
+    "MUSIC_DOWNLOAD_FIRST", "0").strip().lower() in ("1", "on", "true", "yes")
+MUSIC_BACKGROUND_DOWNLOAD = os.environ.get(
+    "MUSIC_BACKGROUND_DOWNLOAD", "0").strip().lower() not in ("0", "off", "false", "no")
+MUSIC_DOWNLOAD_MAX_SECONDS = _env_int("MUSIC_DOWNLOAD_MAX_SECONDS", 900)
+MUSIC_DOWNLOAD_TIMEOUT = max(10, _env_int("MUSIC_DOWNLOAD_TIMEOUT", 40))
 # Free host (0.25 CPU) voice stability: 64k channel par bhi default 48kbps
 # opus (kam CPU + kam UDP, music quality phir bhi achi), ffmpeg ek thread
 # + low compression complexity, aur packets ka bara buffer taake ffmpeg /
@@ -2247,7 +2288,7 @@ MUSIC_AUDIO_FILTER = os.environ.get(
     "highpass=f=20,alimiter=limit=0.95:level=disabled").strip()
 if MUSIC_AUDIO_FILTER.lower() in ("off", "0", "none", "false"):
     MUSIC_AUDIO_FILTER = ""
-MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 300)))  # 300x20ms = 6s
+MUSIC_BUFFER_PACKETS = max(50, min(1500, _env_int("MUSIC_BUFFER_PACKETS", 750)))  # 750x20ms = 15s (stream reset par awaz na tootay)
 MUSIC_PREBUFFER_PACKETS = max(0, min(MUSIC_BUFFER_PACKETS,
                                      _env_int("MUSIC_PREBUFFER_PACKETS", 25)))  # 0.5s: awaz jaldi, buffer peeche bharta rahega
 _music_starting: set[int] = set()          # guilds jahan song prebuffer ho raha hai
@@ -3846,39 +3887,91 @@ def _clear_queue_files(guild_id: int) -> None:
 
 
 def _download_track_file(track) -> str:
-    """Song file download + validate. Sirf tab jab stream fail ho jaye:
-    pehle poora download karne se song late bajta tha (Umair speed)."""
+    """Song ko local file mein download + validate karo. 1 MB ke tukron
+    (Range) mein: har tukra tootay to sirf wahi dobara (3 baar tak), poora
+    download dobara shuru nahi hota. YouTube bhi bari single request ko
+    slow karta hai, chhote tukron par nahi."""
     fd, path = tempfile.mkstemp(prefix="enigma-music-", suffix=".audio")
     os.close(fd)
+    CH = 1024 * 1024
     try:
         headers = {"User-Agent": "Mozilla/5.0"}
         extra = track.get("http_headers")
         if isinstance(extra, dict):
-            headers.update({str(k): str(v) for k, v in extra.items()})
-        req = urllib.request.Request(track["url"], headers=headers)
+            headers.update({str(k): str(v) for k, v in extra.items()
+                            if str(k).lower() != "range"})
+        url = track["url"]
         total = 0
-        deadline = time.monotonic() + 45
-        with urllib.request.urlopen(req, timeout=15) as resp, open(path, "wb") as f:
-            ctype = (resp.headers.get_content_type() or "").lower()
-            if "mpegurl" in ctype or "text/html" in ctype:
-                raise RuntimeError(f"not audio content-type: {ctype}")
-            while True:
-                if time.monotonic() > deadline:
-                    raise RuntimeError("download timed out")
-                chunk = resp.read(131072)
-                if not chunk:
-                    break
-                total += len(chunk)
+        size = None
+        checked_type = False
+        deadline = time.monotonic() + MUSIC_DOWNLOAD_TIMEOUT
+        with open(path, "wb") as f:
+            while size is None or total < size:
+                last_err = None
+                for _attempt in range(4):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("download timed out")
+                    try:
+                        h = dict(headers)
+                        h["Range"] = f"bytes={total}-{total + CH - 1}"
+                        req = urllib.request.Request(url, headers=h)
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            if not checked_type:
+                                ctype = (resp.headers.get_content_type() or "").lower()
+                                if "mpegurl" in ctype or "text/html" in ctype:
+                                    raise RuntimeError(f"not audio content-type: {ctype}")
+                                checked_type = True
+                            status = getattr(resp, "status", 200)
+                            if status == 206:
+                                cr = resp.headers.get("Content-Range", "")
+                                tail = cr.rsplit("/", 1)[-1] if "/" in cr else ""
+                                if tail.isdigit():
+                                    size = int(tail)
+                                    if size > MAX_DOWNLOAD_BYTES:
+                                        raise RuntimeError("download too large")
+                                data = resp.read()
+                                if not data:
+                                    raise OSError("empty chunk")
+                                f.write(data)
+                                total += len(data)
+                                if size is None and len(data) < CH:
+                                    size = total  # akhri tukra
+                            else:
+                                # Server Range nahi mantta: poori body ek baar.
+                                if total != 0:
+                                    raise RuntimeError("range unsupported mid-download")
+                                while True:
+                                    if time.monotonic() > deadline:
+                                        raise RuntimeError("download timed out")
+                                    chunk = resp.read(131072)
+                                    if not chunk:
+                                        break
+                                    total += len(chunk)
+                                    if total > MAX_DOWNLOAD_BYTES:
+                                        raise RuntimeError("download too large")
+                                    f.write(chunk)
+                                size = total
+                        last_err = None
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code in (400, 401, 403, 404, 410):
+                            raise  # URL expire/dead: retry bekar
+                        last_err = e
+                    except RuntimeError:
+                        raise
+                    except (OSError, urllib.error.URLError) as e:
+                        last_err = e  # reset/timeout: wahi tukra dobara
+                if last_err is not None:
+                    raise last_err
                 if total > MAX_DOWNLOAD_BYTES:
                     raise RuntimeError("download too large")
-                f.write(chunk)
         probe = subprocess.run(
             [_ffmpeg_exe(), "-v", "error", "-i", path,
              "-t", "2", "-f", "null", "-"],
             capture_output=True, timeout=15)
         if probe.returncode != 0 or total == 0:
             raise RuntimeError("downloaded file is not valid audio")
-        print(f"Downloaded fallback {track.get('title')!r}: {total} bytes",
+        print(f"Downloaded {track.get('title')!r}: {total} bytes",
               flush=True)
         return path
     except Exception:
@@ -4111,8 +4204,46 @@ def _ffmpeg_exe() -> str:
         return "ffmpeg"
 
 
+_FFMPEG_NET_FLAGS = None
+
+
+def _ffmpeg_net_flags() -> str:
+    """Stream tootne par ffmpeg khud dobara jude: connection reset /
+    network error / 5xx par reconnect, aur atki hui (stall) connection
+    15s baad tod kar reconnect. Flags sirf tab jab ffmpeg build support
+    kare (probe ek baar chalta hai), warna purani settings hi rehti hain."""
+    global _FFMPEG_NET_FLAGS
+    if _FFMPEG_NET_FLAGS is not None:
+        return _FFMPEG_NET_FLAGS
+    flags = ""
+    try:
+        out = subprocess.run(
+            [_ffmpeg_exe(), "-hide_banner", "-h", "protocol=http"],
+            capture_output=True, text=True, timeout=10)
+        text = (out.stdout or "") + (out.stderr or "")
+        if "reconnect_on_network_error" in text:
+            flags += " -reconnect_on_network_error 1"
+        if "reconnect_on_http_error" in text:
+            flags += " -reconnect_on_http_error 5xx"
+        if flags:
+            flags += " -rw_timeout 15000000"
+    except Exception:  # noqa: BLE001
+        flags = ""
+    _FFMPEG_NET_FLAGS = flags
+    print(f"ffmpeg reconnect flags:{flags or ' (support nahi, default)'}",
+          flush=True)
+    return flags
+
+
 def _stream_before_options(track) -> str:
-    opts = FFMPEG_OPTS["before_options"]
+    opts = FFMPEG_OPTS["before_options"] + _ffmpeg_net_flags()
+    try:
+        _resume_at = float(track.get("_resume_offset") or 0) if isinstance(track, dict) else 0
+    except (TypeError, ValueError):
+        _resume_at = 0
+    if _resume_at > 0:
+        # Stream beech mein toot gayi thi: wahin se dobara shuru.
+        opts += f" -ss {_resume_at:.2f}"
     headers = track.get("http_headers") if isinstance(track, dict) else None
     if isinstance(headers, dict) and headers:
         lines = []
@@ -4123,6 +4254,45 @@ def _stream_before_options(track) -> str:
         if lines:
             opts += " -headers " + shlex.quote("\r\n".join(lines) + "\r\n")
     return opts
+
+
+def _start_background_download(loop, track, use_local) -> None:
+    """Stream chal rahi hai: saath mein file download karo. Stream toote to
+    resume local file se hota hai (_after + _resume_offset). Gaana khatam
+    ya skip ho gaya to download poora hone par file foran delete."""
+    track["_finished"] = False
+    if (use_local or not MUSIC_BACKGROUND_DOWNLOAD or track.get("local_path")
+            or track.get("_no_predownload") or track.get("_bg_started")):
+        return
+    try:
+        dur = float(track.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    if not (0 < dur <= MUSIC_DOWNLOAD_MAX_SECONDS):
+        return
+    if ".m3u8" in str(track.get("url", "")).lower():
+        return
+    track["_bg_started"] = True
+    fut = loop.run_in_executor(_music_io_executor, _download_track_file, track)
+
+    def _done(f, _t=track):
+        _t.pop("_bg_started", None)
+        try:
+            path = f.result()
+        except Exception as e:  # noqa: BLE001 - backup hai, play na roko
+            _t["_no_predownload"] = True
+            print(f"Background download failed ({type(e).__name__}); "
+                  f"sirf stream+reconnect", flush=True)
+            return
+        if _t.get("_finished") or _t.get("local_path"):
+            try:
+                os.remove(path)  # gaana khatam ya file pehle se hai
+            except OSError:
+                pass
+            return
+        _t["local_path"] = path
+
+    fut.add_done_callback(_done)
 
 
 def _schedule_play_next(guild) -> None:
@@ -4163,6 +4333,7 @@ class BufferedOpusSource(discord.AudioSource):
         self._ready = threading.Event()
         self._error = None
         self.underruns = 0
+        self.packets_read = 0   # player ne kitne 20ms packets liye (resume position)
         self.max_read_wait_ms = 0.0
         if self._prebuffer == 0:
             self._ready.set()
@@ -4216,6 +4387,7 @@ class BufferedOpusSource(discord.AudioSource):
                 if waited_ms > 40:  # 2 packet se zyada dair = underrun
                     self.underruns += 1
                     self.max_read_wait_ms = max(self.max_read_wait_ms, waited_ms)
+                self.packets_read += 1
                 return data
             except _queue.Empty:
                 if self._stopped.is_set():
@@ -4323,18 +4495,26 @@ async def _play_next_async(guild: discord.Guild):
         # straight from the CDN can stall silently on some hosting networks.
         local_path = track.get("local_path")
         use_local = bool(local_path and os.path.exists(local_path))
-        if (track.pop("_download_first", False) and not use_local
+        _want_dl = bool(track.pop("_download_first", False))
+        if (not _want_dl and MUSIC_DOWNLOAD_FIRST and not use_local
+                and not track.get("_no_predownload")):
+            try:
+                _dur = float(track.get("duration") or 0)
+            except (TypeError, ValueError):
+                _dur = 0
+            if 0 < _dur <= MUSIC_DOWNLOAD_MAX_SECONDS:
+                _want_dl = True  # pehle download: bajte waqt stream tootay hi nahi
+        if (_want_dl and not use_local
                 and ".m3u8" not in str(track.get("url", "")).lower()):
-            # Stream fail hua tha: ab download karke chalao (reliability
-            # fallback, aam halat mein song stream se foran bajta hai).
             try:
                 track["local_path"] = await loop.run_in_executor(
                     _music_io_executor, _download_track_file, track)
                 local_path = track["local_path"]
                 use_local = True
             except Exception as dl_err:  # noqa: BLE001
-                print(f"Download fallback failed ({dl_err}); "
-                      f"streaming instead", flush=True)
+                track["_no_predownload"] = True
+                print(f"Download failed ({type(dl_err).__name__}: {dl_err}); "
+                      f"streaming instead (auto-reconnect backup)", flush=True)
         source = None
         buffered = None
 
@@ -4346,9 +4526,13 @@ async def _play_next_async(guild: discord.Guild):
             # jaisa hai, opus encode discord.py player karega (bitrate
             # vc.play par diya hai).
             if use_local:
+                try:
+                    _lss = float(track.get("_resume_offset") or 0)
+                except (TypeError, ValueError):
+                    _lss = 0
                 raw = discord.FFmpegPCMAudio(
                     local_path, executable=ffmpeg_exe,
-                    before_options="-threads 1",
+                    before_options="-threads 1" + (f" -ss {_lss:.2f}" if _lss > 0 else ""),
                     options="-vn -sn -dn -threads 1" + _af)
             else:
                 raw = discord.FFmpegPCMAudio(
@@ -4470,6 +4654,32 @@ async def _play_next_async(guild: discord.Guild):
                 queues[guild.id].appendleft(_track)
                 _schedule_play_next(guild)
                 return
+            # Stream gaane ke BEECH mein toot gayi (ffmpeg reconnect ke baad
+            # bhi): jahan tak baja wahin se dobara reconnect (max 3 baar).
+            try:
+                _played = float(getattr(_source, "packets_read", 0)) * 0.02
+            except (TypeError, ValueError):
+                _played = 0
+            _pos = float(_track.get("_resume_offset") or 0) + _played
+            if (not _local and duration > 0
+                    and not _track.get("_intentional_stop")
+                    and guild.id not in _voice_leaving
+                    and ".m3u8" not in str(_track.get("url", "")).lower()
+                    and elapsed >= 3 and _pos < duration - 8
+                    and _track.get("_resume_tries", 0) < 3):
+                _track["_resume_tries"] = _track.get("_resume_tries", 0) + 1
+                _track["_resume_offset"] = _pos
+                print(f"Stream toot gayi {_track.get('title')!r} at "
+                      f"{_pos:.0f}s/{duration:.0f}s: reconnect "
+                      f"{_track['_resume_tries']}/3", flush=True)
+                if now_playing.get(guild.id) is _track:
+                    now_playing.pop(guild.id, None)
+                queues[guild.id].appendleft(_track)
+                _schedule_play_next(guild)
+                return
+            _track.pop("_resume_offset", None)
+            _track.pop("_resume_tries", None)
+            _track["_finished"] = True
             _delete_track_file(_track)
             if now_playing.get(guild.id) is _track:
                 now_playing.pop(guild.id, None)
@@ -4490,6 +4700,7 @@ async def _play_next_async(guild: discord.Guild):
                   f"buffer_max={MUSIC_BUFFER_PACKETS} "
                   f"volume={_guild_volume_level(guild.id)}/{VOLUME_MAX}",
                   flush=True)
+            _start_background_download(loop, track, use_local)
             return
         except Exception as e:  # noqa: BLE001 - queue must not stall silently
             print(f"Voice play failed for {track.get('title')!r}: "
