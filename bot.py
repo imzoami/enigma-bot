@@ -4376,6 +4376,19 @@ async def _send_now_playing_card(ctx, track):
     title = str(track.get("title") or "Unknown song")[:200]
     webpage = str(track.get("webpage") or "")
     video_id = _youtube_video_id(webpage) if webpage else None
+    if not video_id:
+        # Name search / fallback source par webpage YouTube ka nahi hota;
+        # card ke liye title se YouTube video dhoondo (sirf tasveer/link).
+        video_id = track.get("_card_video_id")
+        if not video_id:
+            try:
+                meta = await asyncio.to_thread(_youtube_api_metadata, title)
+                if meta and meta.get("target"):
+                    video_id = _youtube_video_id(meta["target"])
+                    if video_id:
+                        track["_card_video_id"] = video_id
+            except Exception:
+                video_id = None
     try:
         embed = discord.Embed(
             title=f"\U0001f3b5 {title}"[:256],
@@ -4410,6 +4423,54 @@ async def _send_now_playing_card(ctx, track):
             f"Now playing **{discord.utils.escape_markdown(title)}**. "
             f"Use `{PREFIX}pause` to pause or `{PREFIX}skip` to skip.")
 
+
+
+
+async def _send_queue_card(ctx, track, position):
+    """Added to Queue bhi Now Playing jaisa YouTube card."""
+    title = str(track.get("title") or "Unknown song")[:200]
+    webpage = str(track.get("webpage") or "")
+    video_id = _youtube_video_id(webpage) if webpage else track.get("_card_video_id")
+    if not video_id:
+        try:
+            meta = await asyncio.to_thread(_youtube_api_metadata, title)
+            if meta and meta.get("target"):
+                video_id = _youtube_video_id(meta["target"])
+                if video_id:
+                    track["_card_video_id"] = video_id
+        except Exception:
+            video_id = None
+    try:
+        embed = discord.Embed(
+            title=f"\U0001f3b5 {title}"[:256],
+            description=(f"Added to Queue at position {position}. "
+                         f"Use `{PREFIX}queue` to see the queue."),
+            color=discord.Color.from_rgb(140, 90, 255),
+            url=(f"https://www.youtube.com/watch?v={video_id}"
+                 if video_id else None),
+        )
+        if video_id:
+            embed.set_thumbnail(
+                url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+        author = getattr(ctx, "author", None)
+        if author is not None:
+            name = str(getattr(author, "display_name", None)
+                       or getattr(author, "name", None) or author)[:256]
+            avatar = (getattr(author, "display_avatar", None)
+                      or getattr(author, "avatar", None))
+            icon_url = str(getattr(avatar, "url", "") or "")
+            if icon_url:
+                embed.set_author(name=name, icon_url=icon_url)
+            else:
+                embed.set_author(name=name)
+        return await ctx.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none())
+    except Exception:
+        return await _send_music_embed(
+            ctx, "Added to Queue",
+            f"Added **{discord.utils.escape_markdown(title)}** to the queue "
+            f"at position {position}. Use `{PREFIX}queue` to see the queue.")
 
 
 async def _music_voice_guard(ctx) -> bool:
@@ -4585,10 +4646,7 @@ async def play(ctx, *, query: str):
     _safe_title = discord.utils.escape_markdown(str(track["title"]))[:200]
     if (ctx.guild.id in _music_starting or ctx.voice_client.is_playing()
             or ctx.voice_client.is_paused()):
-        await _send_music_embed(
-            ctx, "Added to Queue",
-            f"Added **{_safe_title}** to the queue at position "
-            f"{len(queues[ctx.guild.id])}. Use `{PREFIX}queue` to see the queue.")
+        await _send_queue_card(ctx, track, len(queues[ctx.guild.id]))
     else:
         play_next(ctx.guild)
         await _send_now_playing_card(ctx, track)
