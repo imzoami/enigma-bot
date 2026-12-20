@@ -2262,14 +2262,14 @@ MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 # Fast start + tootne se bachao (Umair, 2026-12-20):
 # - Gaana foran STREAM se shuru hota hai (koi intezar nahi).
 # - Saath hi background mein poori file download hoti rehti hai
-#   (MUSIC_BACKGROUND_DOWNLOAD, default on). Stream toote to bot usi
+#   (MUSIC_BACKGROUND_DOWNLOAD, default OFF: sirf stream + reconnect). Stream toote to bot usi
 #   jagah se local file par switch ho jata hai, foran, bina atke.
 # - Download pehle wala mode (shuru mein dair, lekin kabhi nahi tootay):
 #   MUSIC_DOWNLOAD_FIRST=1. Lambe gaane (default 15 min se upar) stream hi.
 MUSIC_DOWNLOAD_FIRST = os.environ.get(
     "MUSIC_DOWNLOAD_FIRST", "0").strip().lower() in ("1", "on", "true", "yes")
 MUSIC_BACKGROUND_DOWNLOAD = os.environ.get(
-    "MUSIC_BACKGROUND_DOWNLOAD", "0").strip().lower() not in ("0", "off", "false", "no")
+    "MUSIC_BACKGROUND_DOWNLOAD", "0").strip().lower() in ("1", "on", "true", "yes")
 MUSIC_DOWNLOAD_MAX_SECONDS = _env_int("MUSIC_DOWNLOAD_MAX_SECONDS", 900)
 MUSIC_DOWNLOAD_TIMEOUT = max(10, _env_int("MUSIC_DOWNLOAD_TIMEOUT", 40))
 # Free host (0.25 CPU) voice stability: 64k channel par bhi default 48kbps
@@ -2280,6 +2280,9 @@ MUSIC_DOWNLOAD_TIMEOUT = max(10, _env_int("MUSIC_DOWNLOAD_TIMEOUT", 40))
 # 64k channel par 64, boosted server par 96). CPU kam rakhna ho to env
 # MUSIC_OPUS_KBPS=48 kar do.
 MUSIC_OPUS_KBPS = max(32, min(128, _env_int("MUSIC_OPUS_KBPS", 96)))
+# Discord voice (UDP) par packet loss ho to FEC zyada rakho: awaz tootna
+# kam hota hai. Percent mein (5-40), default 15.
+MUSIC_PACKET_LOSS = max(0.0, min(0.4, _env_int("MUSIC_PACKET_LOSS_PCT", 15) / 100.0))
 # ffmpeg filter (halka): 20Hz se neeche ka rumble hatao + limiter jo
 # loud songs ko clip/distort hone se rokta hai. Band karna ho to
 # MUSIC_AUDIO_FILTER=off.
@@ -4216,6 +4219,11 @@ def _ffmpeg_net_flags() -> str:
     if _FFMPEG_NET_FLAGS is not None:
         return _FFMPEG_NET_FLAGS
     flags = ""
+    if os.environ.get("MUSIC_FFMPEG_NET_FLAGS", "1").strip().lower() in (
+            "0", "off", "false", "no"):
+        _FFMPEG_NET_FLAGS = ""
+        print("ffmpeg reconnect flags: off (env), purani settings", flush=True)
+        return ""
     try:
         out = subprocess.run(
             [_ffmpeg_exe(), "-hide_banner", "-h", "protocol=http"],
@@ -4690,7 +4698,7 @@ async def _play_next_async(guild: discord.Guild):
             try:
                 vc.play(source, after=_after, bitrate=opus_kbps,
                         bandwidth="full", signal_type="music",
-                        expected_packet_loss=0.05)
+                        expected_packet_loss=MUSIC_PACKET_LOSS)
             except TypeError:
                 # Purane discord.py mein ye options nahi hote.
                 vc.play(source, after=_after, bitrate=opus_kbps)
