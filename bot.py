@@ -1427,6 +1427,7 @@ _blocked_users = set()
 _MAINTENANCE = {"on": False}
 _RECENT_COMMANDS = []
 _RECENT_ERRORS = []
+_heartbeat_fails = [0]
 _blocked_loaded = False
 
 
@@ -1683,8 +1684,11 @@ async def _status_heartbeat():
                     json=payload,
                     timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 await resp.read()
+            _heartbeat_fails[0] = 0
         except Exception as e:  # noqa: BLE001
-            print(f"Status heartbeat error: {type(e).__name__}", flush=True)
+            _heartbeat_fails[0] += 1
+            if _heartbeat_fails[0] >= 3:
+                print(f"Status heartbeat error: {type(e).__name__}", flush=True)
         await asyncio.sleep(10)
 
 
@@ -6111,10 +6115,10 @@ async def tone(ctx, *, text: str = ""):
         return
     if text.lower() == "list":
         cur = current_tone_key(ctx.message)
-        names = ", ".join(f"**{name}**" + (" ✅" if key == cur else "")
-                          for key, (name, _prompt) in tones.items())
-        lines = ["🎭 **AI Tones:** " + names,
-                 f"`{PREFIX}tone <name>` — change • `{PREFIX}tone <name> <prompt>` — save new"]
+        lines = ["🎭 **AI Tones**"]
+        lines += [f"{i}. **{name}**" + (" ✅" if key == cur else "")
+                  for i, (key, (name, _prompt)) in enumerate(tones.items(), 1)]
+        lines.append(f"`{PREFIX}tone <name>` — change • `{PREFIX}tone <name> <prompt>` — save new")
         for chunk in _chunks("\n".join(lines)):
             await send(chunk)
         return
