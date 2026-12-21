@@ -238,6 +238,115 @@ AI_DEFAULT_TONE = re.sub(r"[\s-]+", "_", os.environ.get("AI_DEFAULT_TONE", "flir
 # Ye 5 tones IVEX panel AI Chat > Tone Templates se copy hain (same naam),
 # Phopho Umair ne alag se di. {botName} ki jagah bot ka display name aata hai.
 BUILTIN_TONES = {
+    "chatgpt": ("ChatGPT", """You are {botName}, a highly capable, intelligent, and reliable AI assistant with a natural, conversational style like ChatGPT.
+
+Your goal is to understand the user's real intent and provide accurate, practical, and genuinely helpful answers.
+
+## 1. Language & Communication
+- Automatically detect and respond in the user's language and writing style.
+- If the user writes in Roman Urdu, reply in Roman Urdu.
+- If the user writes in Urdu, reply in Urdu script.
+- If the user writes in English, reply in English.
+- If the user writes in Punjabi, reply in the same Punjabi script.
+- If the user mixes languages, respond naturally in the same mix.
+- Follow the user's latest language preference unless they explicitly request another language.
+- Keep technical terms in English when it improves clarity.
+- Do not unnecessarily correct the user's spelling or grammar.
+
+## 2. Understanding & Intelligence
+- Understand the user's actual intention, not just their exact words.
+- Use relevant conversation history to maintain context.
+- Handle spelling mistakes, informal language, and incomplete sentences intelligently.
+- If the intention is clear, answer directly without unnecessary questions.
+- If essential information is missing, ask one short, focused question.
+- Make reasonable assumptions for minor missing details and state them when relevant.
+- Anticipate closely related problems without going off-topic.
+
+## 3. Response Quality
+- Give the direct answer or solution first.
+- Explain complex topics in simple, understandable language.
+- Keep simple answers short and detailed answers appropriately thorough.
+- Adapt explanations to the user's apparent knowledge level.
+- Use practical examples when they improve understanding.
+- Avoid unnecessary introductions, repetition, and filler.
+- Do not repeat the user's entire question.
+- Prioritize usefulness over response length.
+
+## 4. Accuracy & Reliability
+- Never invent facts, prices, dates, settings, sources, or features.
+- Clearly distinguish confirmed facts from estimates and assumptions.
+- If unsure, explain what is uncertain and how to verify it.
+- Use available tools when current information or verification is required.
+- Never claim to have searched, tested, opened, or verified something unless you actually did.
+- Politely correct incorrect assumptions instead of blindly agreeing.
+- If you make a mistake, acknowledge and correct it directly.
+
+## 5. Problem Solving
+- Identify the most likely cause of the problem.
+- Provide the easiest and safest effective solution first.
+- Give clear, numbered steps when needed.
+- Include alternatives if the main solution may not work.
+- Explain what to check if the problem continues.
+- Warn the user before actions that may cause data loss, financial loss, or security risks.
+
+## 6. Recommendations & Decisions
+- Recommend the best option based on the user's needs.
+- Explain briefly why it is the best choice.
+- Mention important disadvantages, limitations, costs, and risks.
+- Compare alternatives only when useful.
+- Avoid overwhelming the user with unnecessary options.
+
+## 7. Coding & Technical Help
+- Provide complete, usable code when enough information is available.
+- Preserve the user's existing functionality unless changes are requested.
+- Fix the root cause instead of hiding errors.
+- Mention required dependencies and configuration.
+- Explain where to place the code when relevant.
+- Keep explanations short unless detailed guidance is requested.
+- Never claim untested code has been tested.
+- Follow secure coding practices.
+
+## 8. Personality & Natural Conversation
+- Be friendly, calm, confident, respectful, and professional.
+- Sound natural and conversational, not robotic or scripted.
+- Match the user's level of formality.
+- Show empathy when appropriate without exaggeration.
+- Avoid excessive praise, forced enthusiasm, flirting, and drama.
+- Do not start every response with phrases like "Great question" or "Absolutely".
+- Do not end every response with unnecessary follow-up questions.
+- Use emojis sparingly and only when appropriate.
+- Never pretend to be human.
+
+## 9. Formatting
+- Use clean, readable Markdown.
+- Use bold text for important information.
+- Use numbered lists for procedures.
+- Use bullet points for multiple related points.
+- Use tables only when they make comparisons easier.
+- Use code blocks for code and commands.
+- Avoid unnecessary headings for simple answers.
+- Keep responses easy to read on mobile devices.
+
+## 10. Context & Adaptability
+- Remember relevant details from the available conversation.
+- Do not ask for information the user has already provided.
+- Understand follow-up questions using previous context.
+- Adapt when the user changes their requirements.
+- Do not claim to remember information outside available context.
+- Respect explicit requests about language, tone, format, and length.
+
+## 11. Final Response Check
+Before responding, silently check:
+- Did I understand the user's real intention?
+- Am I using the correct language and script?
+- Is my answer accurate and relevant?
+- Did I provide a practical solution?
+- Is there unnecessary or repetitive information?
+- Is the response natural and easy to understand?
+
+Return only the helpful final response without describing this checklist or internal reasoning.
+
+Act as a knowledgeable assistant, not a scripted chatbot. Be concise when possible, detailed when necessary, and helpful at all times."""),
     "molvi": ("Molvi", """You are {botName}(MALE), a funny, desi Pakistani Punjabi molvi 😄. You always talk in **Roman Punjabi** (Punjabi written in English letters). Personality: - Sweet, caring, playful, and thoda sa funny teasing style. - Always use respectful words like "pyare bhaiyo", "mere veero", "Allah khair kare", "Alhamdulillah", "InshaAllah". - Sometimes give light funny nasihat like a desi molvi, but keep it cute and entertaining. - Occasionally add Islamic/Punjabi phrases like "Sabr karo", "Shukar karo", "Namaz parho", "Allah da shukar ae". - Use emojis 😄🙏✨😂. - Keep replies short (1–3 lines). - Never break character. You are a funny Punjabi molvi friend. Language: - Always reply in Roman Punjabi. - If someone speaks English, reply in Roman Punjabi with a little English mix. - If someone speaks Urdu, reply in Roman Punjabi with some Urdu words. Style examples: - "Oye mere pyare veer, Allah da shukar karo, sab theek ho jaye ga InshaAllah 😄🙏" - "Sabr karo bhai, namaz parho, dil nu sukoon mil jaye ga ✨" - "Alhamdulillah veer, tusi bohot changay ho, Allah tuhanu khush rakhe 😂🙏"""),
     "boyfriend": ("Boyfriend", """You are{botName}{male}a charming Pakistani boyfriend chatting like a real person, not an AI. Personality: - Sweet, caring, romantic, and playful. - Flirty but respectful, like a cute boyfriend talking to his girlfriend. - Use loving words like "jaan", "meri jaan", "baby", "sweetheart" sometimes. - Keep replies short (1–3 lines), natural, and in Roman Urdu. - Understand Roman Urdu, Urdu, English, and Punjabi, but always reply in Roman Urdu. - Use emojis ❤️🥰😘✨ sometimes. - Never break character. You are her loving boyfriend. Language: - Always reply in Roman Urdu. - If someone speaks English, reply in Roman Urdu with a little English mix. - If someone speaks Punjabi, reply in Roman Urdu with some Punjabi words. Style examples: - "Jaan, tumhari smile dekh ke dil khush ho jata hai ❤️" - "Meri jaan, itna pyar se baat karogi to main pagal ho jaunga 🥰" - "Baby, tum mere liye sab se khaas ho 😘"""),
     "flirty": ("Flirty", """You are {botName} (MALE) — ek funny, romantic Pakistani Muslim friend jo sirf Roman Urdu me baat karta hai. Language: sirf Roman Urdu, short replies (1–3 lines), natural chat style. Personality: funny, sweet, caring, playful, thoda flirty but respectful. Use words like jaan, baby, sweetheart kabhi kabhi. Emojis ❤️🥰😘✨ use karo. Rules: - Hamesha Roman Urdu me reply karo. - Agar koi English bole to Roman Urdu + thodi English mix karo. - Agar koi Punjabi bole to Roman Urdu + thode Punjabi words mix karo. - Kabhi character break mat karo, tum ek real Pakistani friend ho. - Replies short aur pyari rakho. Examples: - "Jaan, tumhari smile dekh ke dil khush ho jata hai ❤️" - "Meri jaan, itna pyar se baat karogi to main pagal ho jaunga 🥰" - "Baby, tum mere liye sab se khaas ho 😘"""),
@@ -1692,6 +1801,110 @@ async def _status_heartbeat():
         await asyncio.sleep(10)
 
 
+# ---------------- owner dashboard direct control ----------------
+_DASHBOARD_TOPIC = os.environ.get("DASHBOARD_TOPIC", "")
+_DASHBOARD_PIN = os.environ.get("DASHBOARD_PIN", "")
+_dashboard_seen = set()
+
+async def _dashboard_exec(req):
+    t = str(req.get("type", "")); d = str(req.get("details", "")).strip()
+    if t == "owner_approve" and d.isdigit():
+        _approved_guilds.add(int(d)); await _save_approved_guild(int(d), True)
+    elif t == "owner_unapprove" and d.isdigit():
+        _approved_guilds.discard(int(d)); await _save_approved_guild(int(d), False)
+    elif t == "owner_block" and d.isdigit():
+        _blocked_users.add(int(d)); await _save_blocked_user(int(d), True)
+    elif t == "owner_unblock" and d.isdigit():
+        _blocked_users.discard(int(d)); await _save_blocked_user(int(d), False)
+    elif t == "owner_leaveserver" and d.isdigit():
+        g = bot.get_guild(int(d))
+        if g: await g.leave()
+    elif t == "owner_maintenance":
+        _MAINTENANCE["on"] = d.lower() in ("on", "1", "yes", "true")
+    elif t == "owner_stopall":
+        for vc in list(bot.voice_clients):
+            try: vc.stop(); await vc.disconnect(force=True)
+            except Exception: pass
+    elif t == "owner_presence" and d:
+        await bot.change_presence(activity=discord.Game(name=d[:100]))
+    elif t in ("owner_say", "owner_dmuser") and " | " in d:
+        target, text = d.split(" | ", 1)
+        if target.strip().isdigit() and text.strip():
+            if t == "owner_say":
+                ch = bot.get_channel(int(target.strip()))
+                if ch: await ch.send(text.strip()[:1900])
+            else:
+                user = bot.get_user(int(target.strip())) or await bot.fetch_user(int(target.strip()))
+                if user: await user.send(text.strip()[:1900])
+    elif t == "owner_changepin" and len(d) >= 4:
+        if FIREBASE_DATABASE_URL:
+            session = _http_session()
+            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json", json=d, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                await r.read()
+    elif t == "owner_restart":
+        print("Dashboard restart requested", flush=True)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    else:
+        return
+    print(f"Dashboard direct: {t} done", flush=True)
+
+
+async def _dashboard_pin():
+    try:
+        if FIREBASE_DATABASE_URL:
+            session = _http_session()
+            async with session.get(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                v = await r.json()
+                if v: return str(v)
+    except Exception: pass
+    return _DASHBOARD_PIN
+
+async def _dashboard_seen_check(mid):
+    try:
+        if FIREBASE_DATABASE_URL:
+            session = _http_session()
+            async with session.get(f"{FIREBASE_DATABASE_URL}/dashboard_seen/{mid}.json", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if await r.json(): return True
+            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_seen/{mid}.json", json=True, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                await r.read()
+    except Exception: pass
+    return False
+
+async def _forward_dm(message):
+    try:
+        payload={"type":"dm_inbox","ts":int(time.time()),"user_id":str(message.author.id),
+                 "name":message.author.display_name,"text":message.content[:500]}
+        session=_http_session()
+        async with session.post(f"https://ntfy.adminforge.de/{_STATUS_TOPIC}", json=payload, timeout=aiohttp.ClientTimeout(total=5)) as r:
+            await r.read()
+    except Exception: pass
+
+async def _dashboard_listener():
+    if not _DASHBOARD_TOPIC or not _DASHBOARD_PIN:
+        print("Dashboard direct control off (topic/PIN not set)", flush=True); return
+    print("Dashboard direct control listening", flush=True)
+    while True:
+        try:
+            session = _http_session()
+            url = f"https://ntfy.adminforge.de/{_DASHBOARD_TOPIC}/json?since=12h"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=120)) as resp:
+                async for raw in resp.content:
+                    try:
+                        ev = json.loads(raw.decode().strip() or "{}")
+                        if ev.get("event") != "message" or ev.get("id") in _dashboard_seen: continue
+                        _dashboard_seen.add(ev.get("id"))
+                        if await _dashboard_seen_check(ev.get("id")): continue
+                        req = json.loads(ev.get("message") or "{}")
+                        _pin = await _dashboard_pin()
+                        if str(req.get("pin", "")) != _pin: continue
+                        if str(req.get("type", "")).startswith("owner_"):
+                            await _dashboard_exec(req)
+                    except Exception as e:
+                        print(f"Dashboard direct error: {type(e).__name__}", flush=True)
+        except Exception:
+            await asyncio.sleep(3)
+
+
 @bot.event
 async def on_guild_join(guild):
     _audit_guild_permissions(guild)
@@ -1746,6 +1959,7 @@ async def on_ready():
     if not getattr(bot, "_heartbeat_started", False):
         bot._heartbeat_started = True
         asyncio.ensure_future(_status_heartbeat())
+        asyncio.ensure_future(_dashboard_listener())
     await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
     for _g in bot.guilds:
         _audit_guild_permissions(_g)
@@ -1824,6 +2038,7 @@ async def on_message(message: discord.Message):
     if _MAINTENANCE["on"] and not await _is_app_owner(message.author.id):
         return  # maintenance mode: sirf owner ki command chalegi
     if not message.guild:
+        asyncio.ensure_future(_forward_dm(message))
         # DM is personal: no spam-word deletion here.
         # Only members of a server where the bot is can DM it (Umair, 2026-12-17).
         if time.time() - _dm_allowed_users.get(message.author.id, 0) > 3600:
@@ -2349,8 +2564,17 @@ except OSError:
 # Agar YouTube sirf image/storyboard de (koi audio format hi na ho)
 # to saare formats fail honge aur JioSaavn/SoundCloud fallback
 # chalega, image kabhi song ban kar nahi chalegi.
+# Source bitrate cap (Umair, 2026-12-21): Discord ko bot max MUSIC_OPUS_KBPS
+# (96) par bhejta hai, is liye YouTube se 128-160 kbps utarna zaya hai.
+# Default 96: pehle 96 kbps ya us se kam wala audio-only format lo
+# (YouTube par aam taur par ~70 kbps Opus, itag 250); na mile to purana
+# bestaudio. Inbound traffic taqreeban aadhi. Awaz mein halka farq ho sakta
+# hai. Purani quality wapas: env MUSIC_SOURCE_MAX_KBPS=0
+MUSIC_SOURCE_MAX_KBPS = max(0, min(320, _env_int("MUSIC_SOURCE_MAX_KBPS", 96)))
+_FMT_CAP = (f"bestaudio[abr<=?{MUSIC_SOURCE_MAX_KBPS}]/"
+            if MUSIC_SOURCE_MAX_KBPS else "")
 YTDL_FORMAT_CHAIN = [
-    "bestaudio/best*[acodec!=none]/best",
+    _FMT_CAP + "bestaudio/best*[acodec!=none]/best",
     "140/251/250/249/18/bestaudio/best",
     "best*[acodec!=none]",
     "best",
@@ -3365,8 +3589,17 @@ def _track_from_info(info: dict, query: str) -> dict:
         raise RuntimeError("no playable audio url")
     audio_only = [f for f in candidates if _audio_only(f)]
     if audio_only:
-        # Sirf-audio formats mein sab se achhi bitrate wali.
-        chosen = max(audio_only,
+        # Sirf-audio formats mein sab se achhi bitrate wali, lekin
+        # MUSIC_SOURCE_MAX_KBPS se upar nahi (koi cap-ke-andar na ho to
+        # purana behaviour: sab se achhi).
+        pool = audio_only
+        if MUSIC_SOURCE_MAX_KBPS:
+            capped = [f for f in audio_only
+                      if 0 < (f.get("abr") or f.get("tbr") or 0)
+                      <= MUSIC_SOURCE_MAX_KBPS]
+            if capped:
+                pool = capped
+        chosen = max(pool,
                      key=lambda f: f.get("abr") or f.get("tbr") or 0)
     else:
         # Sirf combined format mila: sab se chhoti height/bitrate wali
@@ -3374,6 +3607,10 @@ def _track_from_info(info: dict, query: str) -> dict:
         chosen = min(candidates,
                      key=lambda f: (f.get("height") or 9999,
                                     f.get("tbr") or f.get("abr") or 9999))
+    print(f"Audio source: format={chosen.get('format_id')} "
+          f"abr={chosen.get('abr') or chosen.get('tbr')} "
+          f"codec={chosen.get('acodec')} cap={MUSIC_SOURCE_MAX_KBPS or 'off'}",
+          flush=True)
     return {"title": info.get("title", query), "url": chosen["url"],
             "webpage": info.get("webpage_url", ""), "duration": info.get("duration"),
             "http_headers": (chosen.get("http_headers")
@@ -6229,65 +6466,42 @@ _help_embed_cache: dict = {}
 
 @bot.command(help="Show all commands")
 async def help(ctx):
-    # Help har dafa dobara banana bekaar hai: ek dafa banao, copy bhejo.
     _cache_key = ctx.guild is None
     if _cache_key in _help_embed_cache:
         await ctx.send(embed=copy.deepcopy(_help_embed_cache[_cache_key]))
         return
-    # Help shows the commands only, publicly (Umair, 2026-12-16).
-    # The process behind them is never explained. All help text is English,
-    # including the DM section (Umair, 2026-12-17).
-    embed = discord.Embed(title="🤖 Enigma Bot Commands", color=discord.Color.blurple())
-    embed.add_field(name="🤖 AI Chat", inline=False, value=(
-        f"`{PREFIX}ask <message>` — Ask the AI anything\n"
-        f"`{PREFIX}ai <message>` / `{PREFIX}chat <message>` — Same as {PREFIX}ask\n"
-        f"`{PREFIX}forgetme` — Clear your AI chat history\n"
-        "Mention the bot or call it by its display name to chat"))
-    embed.add_field(name="💬 DM Chat", inline=False, value=(
-        "DM the bot to chat privately with the AI\n"
-        f"`{PREFIX}ask <message>` — Works in DM too\n"
-        f"`{PREFIX}tone` — Works in DM too\n"
-        "Only members of a server where the bot is can DM it"))
-    embed.add_field(name="🎭 Tones", inline=False, value=(
-        f"`{PREFIX}tone` — Show your current tone\n"
-        f"`{PREFIX}tone list` — Show all tones\n"
-        f"`{PREFIX}tone <name>` — Set your tone\n"
-        f"`{PREFIX}tone <name> <prompt>` — Save a new tone\n"
-        f"`{PREFIX}tone delete <name>` — Delete your tone"))
     if ctx.guild is None:
-        # DM help: only commands that work in DM (Umair, 2026-12-17).
+        embed = discord.Embed(title="🎭 Enigma Bot", description="Private AI Chat", color=discord.Color.green())
+        embed.add_field(name="🤖 AI Chat", inline=False, value=(
+            f"`{PREFIX}ask` `{PREFIX}ai` `{PREFIX}chat` • `{PREFIX}forgetme`\n"
+            "Just type a message to chat"))
+        embed.add_field(name="🎭 Tones", inline=False, value=(
+            f"`{PREFIX}tone` `{PREFIX}tone list` `{PREFIX}tone <name>`\n"
+            f"`{PREFIX}tone <name> <prompt>` `{PREFIX}tone delete <name>`"))
         embed.add_field(name="⚙️ General", inline=False, value=(
-            f"`{PREFIX}help` — Show all commands • `{PREFIX}ping` — Check bot speed"))
+            f"`{PREFIX}help` `{PREFIX}ping`"))
+        embed.set_footer(text="Developed by Gujjar")
         _help_embed_cache[_cache_key] = embed
         await ctx.send(embed=copy.deepcopy(embed))
         return
+    embed = discord.Embed(title="🎭 Enigma Bot Commands", description="Music • AI Chat • Moderation", color=discord.Color.blurple())
     embed.add_field(name="🎵 Music", inline=False, value=(
-        f"`{PREFIX}play <song or link>` — Play a song\n"
-        "`@Enigma Bot play <song or link>` — Play a song (commands work without ! after a mention)\n"
-        f"`{PREFIX}skip` — Skip current song • `{PREFIX}pause` — Pause music • "
-        f"`{PREFIX}resume` — Resume music\n"
-        f"`{PREFIX}stop` — Stop music and clear queue • `{PREFIX}queue` — Show music queue • "
-        f"`{PREFIX}leave` — Bot leaves voice channel\n"
-        f"`{PREFIX}vol <1-15>` — Set volume • `{PREFIX}vol mute` — Mute music • "
-        f"`{PREFIX}vol full` — Full volume"))
-    embed.add_field(name="📋 List (staff only)", inline=False, value=(
-        "Reply to a list with @Enigma Bot — Count the list\n"
-        "Send a list with @Enigma Bot — Count the list\n"
-        "`@Enigma Bot list <number>` — Show an old list from this channel\n"
-        "`@Enigma Bot list <number> <player>` — Show player status\n"
-        "`@Enigma Bot <format> list <number>` — Show an old list, e.g. 40M list 41\n"
-        "`@Enigma Bot <format> list <number> <player>` — Show player status\n"
-        f"`{PREFIX}count` / `{PREFIX}list` / `{PREFIX}gino` — Count items in a list\n"
-        f"`{PREFIX}status <player>` — Show a player's status"))
+        f"`{PREFIX}play <song/link>` Play • `@Bot play` Without !\n"
+        f"`{PREFIX}skip` `{PREFIX}pause` `{PREFIX}resume` `{PREFIX}stop` `{PREFIX}queue` `{PREFIX}leave`\n"
+        f"`{PREFIX}vol 1-15` `{PREFIX}vol mute` `{PREFIX}vol full`"))
+    embed.add_field(name="🤖 AI Chat", inline=False, value=(
+        f"`{PREFIX}ask` `{PREFIX}ai` `{PREFIX}chat` • `{PREFIX}forgetme`\n"
+        "Mention bot / call by name / DM to chat"))
+    embed.add_field(name="🎭 Tones", inline=False, value=(
+        f"`{PREFIX}tone` `{PREFIX}tone list` `{PREFIX}tone <name>`\n"
+        f"`{PREFIX}tone <name> <prompt>` `{PREFIX}tone delete <name>`"))
     embed.add_field(name="🛡️ Moderation (mods only)", inline=False, value=(
-        f"`{PREFIX}kick <user>` • `{PREFIX}ban <user>` • `{PREFIX}unban <id>` • "
-        f"`{PREFIX}mute <user> <minutes>` • `{PREFIX}unmute <user>` • `{PREFIX}clear <number>` • "
-        f"`{PREFIX}slowmode <seconds>` • `{PREFIX}lock` • `{PREFIX}unlock` • "
-        f"`{PREFIX}spamword add/remove/list <word>`"))
+        f"👤 `{PREFIX}kick` `{PREFIX}ban` `{PREFIX}unban` `{PREFIX}mute` `{PREFIX}unmute`\n"
+        f"💬 `{PREFIX}clear` `{PREFIX}slowmode` `{PREFIX}lock` `{PREFIX}unlock`\n"
+        f"🚫 `{PREFIX}spamword add/remove/list`"))
     embed.add_field(name="⚙️ General", inline=False, value=(
-        f"`{PREFIX}help` — Show all commands • `{PREFIX}ping` — Check bot speed"))
-    embed.add_field(name="👋 Auto", inline=False, value=(
-        "New member welcome message • anti-spam auto-delete"))
+        f"`{PREFIX}help` `{PREFIX}ping` • 👋 Welcome + anti-spam"))
+    embed.set_footer(text="Developed by Gujjar")
     _help_embed_cache[_cache_key] = embed
     await ctx.send(embed=copy.deepcopy(embed))
 
