@@ -1855,7 +1855,7 @@ async def _dashboard_exec(req):
     elif t == "owner_changepin" and len(d) >= 4:
         if FIREBASE_DATABASE_URL:
             session = _http_session()
-            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json", json=d, timeout=aiohttp.ClientTimeout(total=5)) as r:
+            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json?auth={FIREBASE_ID_TOKEN}", json=d, timeout=aiohttp.ClientTimeout(total=5)) as r:
                 await r.read()
     elif t == "owner_restart":
         print("Dashboard restart requested", flush=True)
@@ -1869,7 +1869,7 @@ async def _dashboard_pin():
     try:
         if FIREBASE_DATABASE_URL:
             session = _http_session()
-            async with session.get(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json", timeout=aiohttp.ClientTimeout(total=5)) as r:
+            async with session.get(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json?auth={FIREBASE_ID_TOKEN}", timeout=aiohttp.ClientTimeout(total=5)) as r:
                 v = await r.json()
                 if v: return str(v)
     except Exception: pass
