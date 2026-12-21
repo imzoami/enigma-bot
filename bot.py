@@ -1804,6 +1804,8 @@ async def _status_heartbeat():
 # ---------------- owner dashboard direct control ----------------
 _DASHBOARD_TOPIC = os.environ.get("DASHBOARD_TOPIC", "")
 _DASHBOARD_PIN = os.environ.get("DASHBOARD_PIN", "")
+_DASHBOARD_SECRET = os.environ.get("DASHBOARD_SECRET", "")
+_DM_TOPIC = os.environ.get("DM_TOPIC", "")
 _dashboard_seen = set()
 
 async def _dashboard_exec(req):
@@ -1875,13 +1877,13 @@ async def _forward_dm(message):
         payload={"type":"dm_inbox","ts":int(time.time()),"user_id":str(message.author.id),
                  "name":message.author.display_name,"text":message.content[:500]}
         session=_http_session()
-        async with session.post(f"https://ntfy.adminforge.de/{_STATUS_TOPIC}", json=payload, timeout=aiohttp.ClientTimeout(total=5)) as r:
+        async with session.post(f"https://ntfy.adminforge.de/{_DM_TOPIC or _STATUS_TOPIC}", json=payload, timeout=aiohttp.ClientTimeout(total=5)) as r:
             await r.read()
     except Exception: pass
 
 async def _dashboard_listener():
-    if not _DASHBOARD_TOPIC or not _DASHBOARD_PIN:
-        print("Dashboard direct control off (topic/PIN not set)", flush=True); return
+    if not _DASHBOARD_TOPIC or not _DASHBOARD_SECRET:
+        print("Dashboard direct control off (topic/secret not set)", flush=True); return
     print("Dashboard direct control listening", flush=True)
     while True:
         try:
@@ -1895,8 +1897,11 @@ async def _dashboard_listener():
                         _dashboard_seen.add(ev.get("id"))
                         if await _dashboard_seen_check(ev.get("id")): continue
                         req = json.loads(ev.get("message") or "{}")
-                        _pin = await _dashboard_pin()
-                        if str(req.get("pin", "")) != _pin: continue
+                        import hmac as _hm, hashlib as _hl
+                        _msg = f"{req.get('type','')}|{req.get('details','')}|{req.get('ts','')}".encode()
+                        _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg, _hl.sha256).hexdigest()
+                        if not _DASHBOARD_SECRET or not _hm.compare_digest(_exp, str(req.get("sig", ""))): continue
+                        if abs(time.time() - int(req.get("ts", 0))) > 43200: continue
                         if str(req.get("type", "")).startswith("owner_"):
                             await _dashboard_exec(req)
                     except Exception as e:
