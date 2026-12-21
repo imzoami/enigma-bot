@@ -131,6 +131,20 @@ TOKEN = os.environ.get("DISCORD_TOKEN", "YOUR_TOKEN_HERE")
 WELCOME_CHANNEL_ID = _env_int("WELCOME_CHANNEL_ID", 0)
 PREFIX = os.environ.get("COMMAND_PREFIX", "!")
 
+# ===================== MUSIC ONLY MODE =====================
+# Sirf music bot banane ke liye: host ke env (Environment Variables) mein
+#     MUSIC_ONLY=1
+# set karo aur bot restart karo. (Ya yahan neeche "0" ko "1" kar do.)
+# ON hone par: sirf music commands (play, skip, pause, resume, stop,
+# queue, vol, leave) + help + ping chalte hain. AI chat, tones, list
+# counting, moderation commands, anti-spam filter, welcome/goodbye
+# messages sab band. Owner ke hidden commands (approve, restart waghera)
+# chalte rahte hain. Wapas sab chalu karna ho: MUSIC_ONLY=0.
+MUSIC_ONLY = os.environ.get("MUSIC_ONLY", "0").strip().lower() in (
+    "1", "on", "true", "yes")
+_MUSIC_ONLY_KEEP = {"play", "skip", "pause", "resume", "stop", "queue",
+                    "vol", "leave", "help", "ping"}
+
 intents = discord.Intents.default()
 intents.members = True            # welcome messages (enable Server Members intent in portal)
 intents.message_content = True    # prefix commands + anti-spam (enable Message Content intent)
@@ -1965,7 +1979,10 @@ async def on_ready():
         bot._heartbeat_started = True
         asyncio.ensure_future(_status_heartbeat())
         asyncio.ensure_future(_dashboard_listener())
-    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help | moderation"))
+    await bot.change_presence(activity=discord.Game(
+        name=f"{PREFIX}play | music" if MUSIC_ONLY else f"{PREFIX}help | moderation"))
+    if MUSIC_ONLY:
+        print("MUSIC ONLY mode ON: AI, moderation, anti-spam, list, welcome band", flush=True)
     for _g in bot.guilds:
         _audit_guild_permissions(_g)
 
@@ -1990,6 +2007,8 @@ def welcome_channel(guild: discord.Guild):
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    if MUSIC_ONLY:
+        return
     if not _guild_approved(member.guild.id):
         return
     ch = welcome_channel(member.guild)
@@ -2011,6 +2030,8 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_member_remove(member: discord.Member):
+    if MUSIC_ONLY:
+        return
     _dm_allowed_users.pop(member.id, None)
     if not _guild_approved(member.guild.id):
         return
@@ -2043,6 +2064,8 @@ async def on_message(message: discord.Message):
     if _MAINTENANCE["on"] and not await _is_app_owner(message.author.id):
         return  # maintenance mode: sirf owner ki command chalegi
     if not message.guild:
+        if MUSIC_ONLY:
+            return
         asyncio.ensure_future(_forward_dm(message))
         # DM is personal: no spam-word deletion here.
         # Only members of a server where the bot is can DM it (Umair, 2026-12-17).
@@ -2086,6 +2109,13 @@ async def on_message(message: discord.Message):
                         allowed_mentions=NO_PING, mention_author=False)
                 except discord.HTTPException:
                     pass
+        return
+    if MUSIC_ONLY:
+        _mo_text = _prefixed_command_text(message)
+        if _mo_text:
+            await _process_prefixed_command(message, _mo_text)
+        elif message.content.strip().startswith(PREFIX):
+            await bot.process_commands(message)
         return
     if not _guild_approved(message.guild.id):
         # Owner approve/unapprove kar sakta hai, baqi sab band hai.
@@ -6602,7 +6632,22 @@ async def on_command_error(ctx, error):
     except discord.HTTPException:
         pass
 
+def _strip_to_music_only() -> None:
+    """MUSIC_ONLY=1: music/help/ping aur owner ke hidden commands ke ilawa
+    saari commands (AI, tone, list, moderation) hata do."""
+    removed = []
+    for cmd in list(bot.commands):
+        if cmd.name in _MUSIC_ONLY_KEEP or getattr(cmd, "hidden", False):
+            continue
+        bot.remove_command(cmd.name)
+        removed.append(cmd.name)
+    print(f"MUSIC ONLY: removed commands: {', '.join(sorted(removed)) or '-'}",
+          flush=True)
+
+
 if __name__ == "__main__":
+    if MUSIC_ONLY:
+        _strip_to_music_only()
     if not TOKEN or TOKEN == "YOUR_TOKEN_HERE":
         raise SystemExit("Put your token in TOKEN above, or set the DISCORD_TOKEN environment variable first.")
     bot.run(TOKEN)
