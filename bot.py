@@ -2605,7 +2605,7 @@ except OSError:
 # (YouTube par aam taur par ~70 kbps Opus, itag 250); na mile to purana
 # bestaudio. Inbound traffic taqreeban aadhi. Awaz mein halka farq ho sakta
 # hai. Purani quality wapas: env MUSIC_SOURCE_MAX_KBPS=0
-MUSIC_SOURCE_MAX_KBPS = max(0, min(320, _env_int("MUSIC_SOURCE_MAX_KBPS", 96)))
+MUSIC_SOURCE_MAX_KBPS = max(0, min(320, _env_int("MUSIC_SOURCE_MAX_KBPS", 0)))
 _FMT_CAP = (f"bestaudio[abr<=?{MUSIC_SOURCE_MAX_KBPS}]/"
             if MUSIC_SOURCE_MAX_KBPS else "")
 YTDL_FORMAT_CHAIN = [
