@@ -441,7 +441,8 @@ def _tone_slot(message) -> str:
 
 
 def current_tone_key(message) -> str:
-    key = _tone_choice.get(_tone_slot(message), AI_DEFAULT_TONE)
+    _gid = str(message.guild.id) if message.guild else ""
+    key = _tone_choice.get(_tone_slot(message)) or _SRV["tone"].get(_gid) or AI_DEFAULT_TONE
     return key if key in all_tones() else "flirty"
 
 
@@ -1782,6 +1783,11 @@ async def _status_heartbeat():
                     "paused": bool(_vc and _vc.is_paused()),
                     "song": str(_track.get("title", ""))[:120],
                     "missing_permissions": _missing,
+                    "nick": (g.me.nick or "") if g.me else "",
+                    "avatar": _safe_avatar(g),
+                    "text_ch": len(g.text_channels), "voice_ch": len(g.voice_channels),
+                    "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"],
+                    "tone": _SRV["tone"].get(str(g.id), ""),
                 })
             payload = {
                 "type": "bot_status",
@@ -1797,6 +1803,8 @@ async def _status_heartbeat():
                 "uptime_s": int(time.time() - _BOT_STARTED_AT),
                 "latency_ms": round(bot.latency * 1000) if bot.latency else 0,
                 "maintenance": _MAINTENANCE["on"],
+                "bot_name": str(bot.user.name) if bot.user else "",
+                "tones": [[k, str(v[0])[:32]] for k, v in list(all_tones().items())[:40]],
                 "servers": _servers,
                 "recent_commands": _RECENT_COMMANDS[-15:],
                 "recent_errors": _RECENT_ERRORS[-10:],
@@ -1822,8 +1830,210 @@ _DASHBOARD_SECRET = os.environ.get("DASHBOARD_SECRET", "")
 _DM_TOPIC = os.environ.get("DM_TOPIC", "")
 _dashboard_seen = set()
 
+# ---------------- per-server settings (server owner dashboard) ----------------
+_SRV_FILE = os.environ.get("SERVER_SETTINGS_FILE", os.path.join(BASE_DIR, "server_settings.json"))
+_SRV = {"paused": [], "maint": [], "blocked": {}, "tone": {}}
+
+
+def _srv_load():
+    try:
+        with open(_SRV_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        for k in ("paused", "maint"):
+            _SRV[k] = [str(x) for x in data.get(k, []) if str(x).isdigit()]
+        _SRV["blocked"] = {str(g): [str(u) for u in us if str(u).isdigit()]
+                           for g, us in data.get("blocked", {}).items() if isinstance(us, list)}
+        _SRV["tone"] = {str(g): str(k) for g, k in data.get("tone", {}).items()}
+    except Exception:
+        pass
+
+
+_srv_load()
+
+
+def _srv_save():
+    _save_json_background(_SRV_FILE, copy.deepcopy(_SRV))
+
+
+def _safe_avatar(g):
+    try:
+        return str(g.me.display_avatar.url) if g.me else ""
+    except Exception:
+        return ""
+
+
+def _dash_log(ok, cmd, g, info=""):
+    name = g.name if g else "?"
+    if ok:
+        _RECENT_COMMANDS.append({"cmd": "dash:" + cmd, "guild": name, "user": "Dashboard", "ts": int(time.time())})
+        del _RECENT_COMMANDS[:-30]
+    else:
+        _RECENT_ERRORS.append({"error": f"dashboard {cmd}: {info}"[:160], "guild": name, "ts": int(time.time())})
+        del _RECENT_ERRORS[:-20]
+
+
+async def _fetch_image_data_uri(url):
+    import base64, ipaddress, socket
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or not u.hostname or len(url) > 500:
+        raise ValueError("Image link https:// se shuru hona chahiye")
+    infos = await asyncio.get_running_loop().getaddrinfo(u.hostname, 443, type=socket.SOCK_STREAM)
+    if not infos or any(not ipaddress.ip_address(i[4][0]).is_global for i in infos):
+        raise ValueError("Ye image link allowed nahi")  # SSRF roak: private/local address band
+    async with _http_session().get(url, timeout=aiohttp.ClientTimeout(total=15), allow_redirects=False) as r:
+        if r.status != 200:
+            raise ValueError(f"Image download fail (HTTP {r.status})")
+        ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+            raise ValueError("Sirf png/jpg/gif/webp image allowed hai")
+        data = b""
+        async for chunk in r.content.iter_chunked(65536):
+            data += chunk
+            if len(data) > 2_000_000:
+                raise ValueError("Image 2MB se choti honi chahiye")
+    return f"data:{ctype};base64,{base64.b64encode(data).decode()}"
+
+
+async def _avatar_from_firebase(gid):
+    if not FIREBASE_DATABASE_URL:
+        raise ValueError("FIREBASE_DATABASE_URL set nahi hai")
+    url = f"{FIREBASE_DATABASE_URL}/server_avatars/{gid}.json"
+    if FIREBASE_ID_TOKEN:
+        url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+    async with _http_session().get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+        if r.status != 200:
+            raise ValueError(f"Firebase se picture nahi mili (HTTP {r.status})")
+        v = await r.json()
+    if (not isinstance(v, str) or len(v) > 2_800_000
+            or not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+", v)):
+        raise ValueError("Upload ki hui picture nahi mili ya galat hai")
+    try:
+        async with _http_session().delete(url, timeout=aiohttp.ClientTimeout(total=10)) as r2:
+            await r2.read()  # kaam ho gaya, Firebase se hata do
+    except Exception:
+        pass
+    return v
+
+
+async def _find_member(g, username, uid):
+    if uid.isdigit():
+        m = g.get_member(int(uid))
+        if m:
+            return m
+        try:
+            return await g.fetch_member(int(uid))
+        except discord.HTTPException:
+            return None
+    name = username.lower().lstrip("@")
+    if not name:
+        return None
+    names = lambda m: {m.name.lower(), (m.global_name or "").lower(), m.display_name.lower()}
+    hits = [m for m in g.members if name in names(m)]
+    if not hits:
+        try:
+            hits = [m for m in await g.query_members(query=name, limit=10) if name in names(m)]
+        except Exception:
+            hits = []
+    return hits[0] if len(hits) == 1 else None
+
+
+async def _server_exec(t, d):
+    parts = [x.strip() for x in d.split(" | ", 4)]
+    gid = parts[0] if parts else ""
+    g = bot.get_guild(int(gid)) if gid.isdigit() else None
+    cmd = t[len("owner_server_"):]
+    if not g:
+        _dash_log(False, cmd, None, "server not found"); return
+    arg = lambda i: parts[i] if len(parts) > i else ""
+    rest = " | ".join(parts[1:])
+    try:
+        if cmd in ("startbot", "stopbot"):
+            L = _SRV["paused"]
+            if cmd == "stopbot" and gid not in L: L.append(gid)
+            if cmd == "startbot" and gid in L: L.remove(gid)  # approval nahi badalta, sirf pause hatata hai
+            _srv_save()
+        elif cmd in ("maintenance_on", "maintenance_off"):
+            L = _SRV["maint"]
+            if cmd == "maintenance_on" and gid not in L: L.append(gid)
+            if cmd == "maintenance_off" and gid in L: L.remove(gid)
+            _srv_save()
+        elif cmd == "stopmusic":
+            vc = g.voice_client
+            if vc:
+                vc.stop(); await vc.disconnect(force=True)
+        elif cmd == "leaveserver":
+            await g.leave()
+        elif cmd == "say":
+            ch = g.get_channel(int(arg(1))) if arg(1).isdigit() else None
+            text = " | ".join(parts[2:])
+            if not ch or not hasattr(ch, "send") or not text:
+                raise ValueError("Channel is not in this server or the message is empty")
+            await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
+        elif cmd == "tone":
+            key = _tone_key(rest)
+            if key in ("", "reset", "default"):
+                _SRV["tone"].pop(gid, None)
+            elif key in all_tones():
+                _SRV["tone"][gid] = key
+            else:
+                raise ValueError("That tone does not exist")
+            _srv_save()
+        elif cmd in ("nick", "avatar"):
+            payload = {}
+            if cmd == "nick":
+                payload["nick"] = None if rest.lower() in ("", "reset") else rest[:32]
+            else:
+                if rest.lower() in ("", "reset"):
+                    payload["avatar"] = None
+                elif rest == "fb:upload":  # dashboard se gallery upload
+                    payload["avatar"] = await _avatar_from_firebase(gid)
+                else:
+                    payload["avatar"] = await _fetch_image_data_uri(rest)
+            await bot.http.request(discord.http.Route("PATCH", "/guilds/{guild_id}/members/@me", guild_id=g.id), json=payload)
+        elif cmd in ("timeout", "untimeout", "kick", "ban", "unban", "block", "unblock", "dmuser"):
+            username, uid, reason, extra = arg(1), arg(2), arg(3), arg(4)
+            if uid and not uid.isdigit():
+                raise ValueError("Invalid User ID")
+            m = await _find_member(g, username, uid)
+            target_id = m.id if m else (int(uid) if uid else 0)
+            if not target_id:
+                raise ValueError("Member not found (write the full username or give a User ID)")
+            if target_id in (bot.user.id, g.owner_id) or await _is_app_owner(target_id):
+                raise ValueError("Action is not allowed on this user")
+            why = f"Dashboard: {reason}"[:400] if reason else "Server owner dashboard"
+            if cmd in ("block", "unblock"):
+                L = _SRV["blocked"].setdefault(gid, [])
+                if cmd == "block" and str(target_id) not in L: L.append(str(target_id))
+                if cmd == "unblock" and str(target_id) in L: L.remove(str(target_id))
+                _srv_save()
+            elif cmd == "ban":
+                await g.ban(discord.Object(id=target_id), reason=why, delete_message_days=0)
+            elif cmd == "unban":
+                await g.unban(discord.Object(id=target_id), reason=why)
+            else:
+                if not m: raise ValueError("Ye user is server mein nahi hai")
+                if cmd == "kick": await m.kick(reason=why)
+                elif cmd == "untimeout": await m.timeout(None, reason=why)
+                elif cmd == "timeout":
+                    secs = max(60, min(int(extra) if extra.isdigit() else 3600, 2419200))
+                    await m.timeout(timedelta(seconds=secs), reason=why)
+                elif cmd == "dmuser":
+                    if not extra: raise ValueError("DM message khali hai")
+                    await m.send(extra[:1900])
+        else:
+            return
+        _dash_log(True, cmd, g)
+        print(f"Dashboard server: {cmd} done ({g.name})", flush=True)
+    except discord.Forbidden:
+        _dash_log(False, cmd, g, "Bot ke paas permission/role kam hai")
+    except Exception as e:
+        _dash_log(False, cmd, g, f"{type(e).__name__}: {e}")
+
+
 async def _dashboard_exec(req):
     t = str(req.get("type", "")); d = str(req.get("details", "")).strip()
+    if t.startswith("owner_server_"):
+        await _server_exec(t, d); return
     if t == "owner_approve" and d.isdigit():
         _approved_guilds.add(int(d)); await _save_approved_guild(int(d), True)
     elif t == "owner_unapprove" and d.isdigit():
@@ -1835,8 +2045,10 @@ async def _dashboard_exec(req):
     elif t == "owner_leaveserver" and d.isdigit():
         g = bot.get_guild(int(d))
         if g: await g.leave()
-    elif t == "owner_maintenance":
-        _MAINTENANCE["on"] = d.lower() in ("on", "1", "yes", "true")
+    elif t in ("owner_maintenance", "owner_maintenance_on", "owner_maintenance_off"):
+        # dashboard "owner_maintenance_on/off" bhejta hai, purana "owner_maintenance" + on/off bhi chalta hai
+        _MAINTENANCE["on"] = (t == "owner_maintenance_on") or (
+            t == "owner_maintenance" and d.lower() in ("on", "1", "yes", "true"))
     elif t == "owner_stopall":
         for vc in list(bot.voice_clients):
             try: vc.stop(); await vc.disconnect(force=True)
@@ -1853,10 +2065,20 @@ async def _dashboard_exec(req):
                 user = bot.get_user(int(target.strip())) or await bot.fetch_user(int(target.strip()))
                 if user: await user.send(text.strip()[:1900])
     elif t == "owner_changepin" and len(d) >= 4:
-        if FIREBASE_DATABASE_URL:
-            session = _http_session()
-            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_pin.json?auth={FIREBASE_ID_TOKEN}", json=d, timeout=aiohttp.ClientTimeout(total=5)) as r:
-                await r.read()
+        if not FIREBASE_DATABASE_URL:
+            print("Dashboard changepin FAILED: FIREBASE_DATABASE_URL set nahi hai", flush=True)
+            return
+        _url = f"{FIREBASE_DATABASE_URL}/dashboard_pin.json"
+        if FIREBASE_ID_TOKEN:
+            _url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+        session = _http_session()
+        async with session.put(_url, json=d, timeout=aiohttp.ClientTimeout(total=10)) as r:
+            _body = (await r.text())[:150]
+        if r.status != 200:
+            # pehle ye error chup-chap ignore hota tha (token expire / rules deny)
+            print(f"Dashboard changepin FAILED: Firebase HTTP {r.status} {_body}", flush=True)
+            return
+        print("Dashboard changepin saved to Firebase /dashboard_pin", flush=True)
     elif t == "owner_restart":
         print("Dashboard restart requested", flush=True)
         os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -1915,7 +2137,7 @@ async def _dashboard_listener():
                         _msg = f"{req.get('type','')}|{req.get('details','')}|{req.get('ts','')}".encode()
                         _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg, _hl.sha256).hexdigest()
                         if not _DASHBOARD_SECRET or not _hm.compare_digest(_exp, str(req.get("sig", ""))): continue
-                        if abs(time.time() - int(req.get("ts", 0))) > 43200: continue
+                        if abs(time.time() - int(req.get("ts", 0))) > 43200 or int(req.get("ts", 0)) < _BOT_STARTED_AT - 5: continue
                         if str(req.get("type", "")).startswith("owner_"):
                             await _dashboard_exec(req)
                     except Exception as e:
@@ -2063,6 +2285,14 @@ async def on_message(message: discord.Message):
         return
     if _MAINTENANCE["on"] and not await _is_app_owner(message.author.id):
         return  # maintenance mode: sirf owner ki command chalegi
+    if message.guild:  # server owner dashboard ki settings
+        _g = str(message.guild.id)
+        if str(message.author.id) in _SRV["blocked"].get(_g, []):
+            return
+        if _g in _SRV["paused"] and not await _is_app_owner(message.author.id):
+            return  # server owner ne bot is server mein stop kiya hai
+        if _g in _SRV["maint"] and message.author.id != message.guild.owner_id and not await _is_app_owner(message.author.id):
+            return  # server maintenance: sirf server owner / bot owner
     if not message.guild:
         if MUSIC_ONLY:
             return
@@ -2773,7 +3003,7 @@ YTDL_OPTS["logger"] = _YtdlQuietLogger()
 # quality 48kbps par phir bhi theek. -vbr constrained: packet size stable.
 FFMPEG_OPTS = {"before_options": "-threads 1 -reconnect 1 -reconnect_streamed 1 "
                                 "-reconnect_delay_max 5 "
-                                "-probesize 262144 -analyzeduration 1000000",
+                                "-probesize 65536 -analyzeduration 500000",
                "options": "-vn -sn -dn -threads 1 -compression_level 3 "
                           "-application audio -vbr constrained"}
 
@@ -3012,8 +3242,8 @@ def _music_tokens(value) -> list:
 # cooldown ke dauran YouTube try hi nahi hoga, direct JioSaavn chalega.
 # Same song ki duplicate requests ek hi extraction share karti hain,
 # search result cache hota hai, aur extraction ek waqt mein limited hai.
-MUSIC_SEARCH_CACHE_TTL = max(0, _env_int("MUSIC_SEARCH_CACHE_TTL_SECONDS", 1800))
-MUSIC_SEARCH_CACHE_MAX = max(1, _env_int("MUSIC_SEARCH_CACHE_MAX", 200))
+MUSIC_SEARCH_CACHE_TTL = max(0, _env_int("MUSIC_SEARCH_CACHE_TTL_SECONDS", 7200))
+MUSIC_SEARCH_CACHE_MAX = max(1, _env_int("MUSIC_SEARCH_CACHE_MAX", 500))
 YOUTUBE_VERIFICATION_THRESHOLD = max(
     1, _env_int("YOUTUBE_VERIFICATION_THRESHOLD", 1))  # pehli verification par hi cooldown: agle songs direct JioSaavn, wait nahi
 YOUTUBE_COOLDOWN_SECONDS = max(
@@ -3035,7 +3265,7 @@ YOUTUBE_API_SEARCH = os.environ.get("YOUTUBE_API_SEARCH", "1").strip() != "0"
 YOUTUBE_API_FAST_JIOSAAVN = os.environ.get(
     "YOUTUBE_API_FAST_JIOSAAVN", "1").strip() != "0"
 MUSIC_EXTRACTION_CONCURRENCY = max(
-    1, min(4, _env_int("MUSIC_EXTRACTION_CONCURRENCY", 1)))
+    1, min(4, _env_int("MUSIC_EXTRACTION_CONCURRENCY", 2)))
 _music_search_cache: OrderedDict = OrderedDict()  # key -> (expiry, track)
 _music_cache_lock = threading.Lock()
 _music_inflight: dict = {}                        # key -> asyncio.Task
@@ -3385,9 +3615,10 @@ def _ytdlp_extract(target: str, opts: dict):
             attempt = dict(base)
             if client in _YT_NO_COOKIE_CLIENTS:
                 attempt.pop("cookiefile", None)
+            _yt_args = {"skip": ["dash", "translated_subs"]}  # extra requests bachao
             if client != "default":
-                attempt["extractor_args"] = {
-                    "youtube": {"player_client": [client]}}
+                _yt_args["player_client"] = [client]
+            attempt["extractor_args"] = {"youtube": _yt_args}
             print(f"YouTube client try: {client}", flush=True)
             try:
                 info = _ytdlp_extract_once(target, attempt)
@@ -4724,6 +4955,20 @@ def play_next(guild: discord.Guild):
     task.add_done_callback(_done)
 
 
+async def _prefetch_next_task(query: str):
+    await asyncio.sleep(6)  # abhi chalne wale song / user ki search ko pehle jagah do
+    try:
+        await fetch_track(query)  # cache + dedupe: baad mein fetch_track foran cache se dega
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _prefetch_next(guild_id: int):
+    q = queues.get(guild_id)
+    if q and q[0].get("_lazy") and q[0].get("webpage_url"):
+        asyncio.ensure_future(_prefetch_next_task(q[0]["webpage_url"]))
+
+
 async def _play_next_async(guild: discord.Guild):
     loop = asyncio.get_running_loop()
     while True:  # iterative: lambi failing queue recursion se crash nahi hogi
@@ -4752,6 +4997,7 @@ async def _play_next_async(guild: discord.Guild):
                       flush=True)
                 continue
         now_playing[guild.id] = track
+        _prefetch_next(guild.id)
         ffmpeg_exe = _ffmpeg_exe()
         # Channel bitrate se zyada opus bhejna Discord drop/clamp kar sakta
         # hai; 128k default 64k channel par match karo.
@@ -6542,11 +6788,18 @@ async def help(ctx):
 
 @bot.event
 async def on_command_error(ctx, error):
-    _RECENT_ERRORS.append({
+    _err = {
         "error": f"{type(error).__name__}: {error}"[:160],
         "guild": ctx.guild.name if ctx.guild else "DM",
+        "channel": getattr(ctx.channel, "name", "DM"),
+        "user": str(ctx.author),
+        "command": str(getattr(ctx, "invoked_with", "") or ""),
         "ts": int(time.time()),
-    })
+    }
+    _RECENT_ERRORS.append(_err)
+    print(f"Command error: {_err['error']} | server={_err['guild']} "
+          f"channel=#{_err['channel']} user={_err['user']} "
+          f"command={_err['command']}", flush=True)
     del _RECENT_ERRORS[:-20]
     # Wrong-use / permission / DM: har command par clear English warning,
     # bot chup nahi rahega. Unknown command sirf tab warn hoga jab wo
