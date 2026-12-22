@@ -1949,7 +1949,7 @@ async def _announce_all_channels(g, text):
             continue
         try:
             await ch.send(text[:1900],
-                          allowed_mentions=discord.AllowedMentions.none())
+                          allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
             sent += 1
         except Exception:
             failed += 1
@@ -2063,7 +2063,7 @@ async def _server_exec(t, d, reqid=""):
             text = " | ".join(parts[2:])
             if not ch or not hasattr(ch, "send") or not text:
                 raise ValueError("Channel is not in this server or the message is empty")
-            await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
+            await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
         elif cmd == "tone":
             key = _tone_key(rest)
             if key in ("", "reset", "default"):
@@ -2173,7 +2173,7 @@ async def _dashboard_exec(req):
         if target.strip().isdigit() and text.strip():
             if t == "owner_say":
                 ch = bot.get_channel(int(target.strip()))
-                if ch: await ch.send(text.strip()[:1900])
+                if ch: await ch.send(text.strip()[:1900], allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
             else:
                 user = bot.get_user(int(target.strip())) or await bot.fetch_user(int(target.strip()))
                 if user: await user.send(text.strip()[:1900])
@@ -2211,15 +2211,25 @@ async def _dashboard_pin():
     return _DASHBOARD_PIN
 
 async def _dashboard_seen_check(mid):
+    # True only when Firebase really stores a seen flag. A permission-denied
+    # error object is truthy too; treating it as "seen" silently dropped
+    # every dashboard command (OA announcement failure, 2026-12-22).
     try:
         if FIREBASE_DATABASE_URL:
             session = _http_session()
-            async with session.get(f"{FIREBASE_DATABASE_URL}/dashboard_seen/{mid}.json", timeout=aiohttp.ClientTimeout(total=5)) as r:
-                if await r.json(): return True
-            async with session.put(f"{FIREBASE_DATABASE_URL}/dashboard_seen/{mid}.json", json=True, timeout=aiohttp.ClientTimeout(total=5)) as r:
+            async with session.get(_fb_url(f"dashboard_seen/{mid}"),
+                                   timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status == 200:
+                    v = await r.json()
+                    if v is True or v == 1:
+                        return True
+            async with session.put(_fb_url(f"dashboard_seen/{mid}"), json=True,
+                                   timeout=aiohttp.ClientTimeout(total=10)) as r:
                 await r.read()
-    except Exception: pass
+    except Exception:
+        pass
     return False
+
 
 async def _forward_dm(message):
     try:
@@ -2268,8 +2278,11 @@ async def _dashboard_queue_poller():
             async with session.get(
                     _fb_url("dashboard_cmds"),
                     timeout=aiohttp.ClientTimeout(total=10)) as r:
-                cmds = await r.json() if r.status == 200 else None
-            if not isinstance(cmds, dict):
+                if r.status != 200:
+                    print(f"Dashboard queue poll HTTP {r.status}", flush=True)
+                    await asyncio.sleep(10); continue
+                cmds = await r.json()
+            if not isinstance(cmds, dict) or not cmds:
                 continue
             for mid, req in list(cmds.items())[:20]:
                 try:
@@ -2292,15 +2305,23 @@ async def _dashboard_queue_poller():
                 _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg,
                                _hl.sha256).hexdigest()
                 if not _hm.compare_digest(_exp, str(req.get("sig", ""))):
+                    print(f"Dashboard command rejected: bad signature "
+                          f"type={req.get('type','')}", flush=True)
                     continue
                 try:
                     ts = int(req.get("ts", 0))
                 except Exception:
                     continue
-                if abs(time.time() - ts) > 43200 or ts < _BOT_STARTED_AT - 5:
+                if abs(time.time() - ts) > 43200:
+                    print(f"Dashboard command rejected: stale "
+                          f"type={req.get('type','')}", flush=True)
                     continue
                 if str(req.get("type", "")).startswith("owner_"):
+                    print(f"Dashboard command received: {req.get('type','')}",
+                          flush=True)
                     await _dashboard_exec(req)
+                    print(f"Dashboard command executed: {req.get('type','')}",
+                          flush=True)
         except Exception as e:
             print(f"Dashboard queue error: {type(e).__name__}", flush=True)
             await asyncio.sleep(5)
@@ -2567,6 +2588,9 @@ async def on_message(message: discord.Message):
     # Staff/hosts call link repeat kar sakte hain, lekin same message
     # repeat spam sab par lagega, staff par bhi (Umair, 2026-12-20).
     _staff = isinstance(member, discord.Member) and (is_mod(member) or is_staff(member))
+    _owner_send = bool(re.match(rf"{re.escape(PREFIX)}send(\s|$)",
+                                message.content.strip().lower())) and \
+        await _is_app_owner(member.id)
     _is_link = "http://" in message.content or "https://" in message.content
     if isinstance(member, discord.Member) and not (_staff and _is_link):
         now = time.time()
@@ -2586,7 +2610,7 @@ async def on_message(message: discord.Message):
         # warning ke saath 1 minute timeout.
         _pos = (count - 1) % REPEAT_LIMIT + 1
         _round = (count - 1) // REPEAT_LIMIT + 1
-        if count >= 2 and not command_text and _pos in (2, 3):
+        if count >= 2 and not command_text and not _owner_send and _pos in (2, 3):
             if await _safe_delete_message(message, "Repeat spam"):
                 print(f"Repeat spam deleted guild={message.guild.id} "
                       f"user={member.id} count={count}", flush=True)
@@ -2597,7 +2621,7 @@ async def on_message(message: discord.Message):
             reason = "invite links are not allowed"
         elif len(times) > SPAM_LIMIT and not _staff:
             reason = "sending messages too fast"
-        elif count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT:
+        elif count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT and not _owner_send:
             reason = "repeating the same message"
 
         if reason:
