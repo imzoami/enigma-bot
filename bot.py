@@ -5295,12 +5295,12 @@ def _suggested_voice_channel(ctx):
     return usable[0] if usable else None
 
 
-def _music_embed(ctx, title: str, description: str) -> discord.Embed:
+def _music_embed(ctx, title: str, description: str, color=None) -> discord.Embed:
     """Musico-style music reply: command dene wale ka naam/avatar sath."""
     embed = discord.Embed(
         title=str(title)[:256],
         description=str(description)[:4096],
-        color=discord.Color.from_rgb(139, 92, 246),
+        color=color if color is not None else discord.Color.from_rgb(139, 92, 246),
     )
     author = getattr(ctx, "author", None)
     if author is not None:
@@ -5315,9 +5315,9 @@ def _music_embed(ctx, title: str, description: str) -> discord.Embed:
     return embed
 
 
-async def _send_music_embed(ctx, title: str, description: str):
+async def _send_music_embed(ctx, title: str, description: str, color=None):
     return await ctx.send(
-        embed=_music_embed(ctx, title, description),
+        embed=_music_embed(ctx, title, description, color=color),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -5448,8 +5448,9 @@ async def _music_voice_guard(ctx) -> bool:
         if user_channel is not None and user_channel.id == bot_channel.id:
             return True
         await _send_music_embed(
-            ctx, "Voice Channel Required",
-            f"⛔ You must be in {_channel_mention(bot_channel)} to use this command")
+            ctx, "Already Playing",
+            f"⚠️ Bot is already playing in 🔊 {bot_channel.name}.",
+            color=discord.Color.yellow())
         return False
     afk_id = getattr(getattr(ctx.guild, "afk_channel", None), "id", None)
     if user_channel is not None and user_channel.id != afk_id:
@@ -5458,11 +5459,13 @@ async def _music_voice_guard(ctx) -> bool:
     if suggested is not None:
         await _send_music_embed(
             ctx, "Voice Channel Required",
-            f"⛔ You must be in {_channel_mention(suggested)} to use this command")
+            f"⛔ You must be in {_channel_mention(suggested)} to use this command",
+            color=discord.Color.yellow())
     else:
         await _send_music_embed(
             ctx, "Voice Channel Required",
-            "⛔ You must be in a voice channel to use this command")
+            "⛔ You must be in a voice channel to use this command",
+            color=discord.Color.yellow())
     return False
 
 
@@ -5491,7 +5494,8 @@ async def ensure_voice(ctx) -> bool:
                   f"speak={perms.speak}", flush=True)
             await _send_music_embed(
                 ctx, "Permission Needed",
-                "I need Connect and Speak permission in this voice channel.")
+                "I need Connect and Speak permission in this voice channel.",
+                color=discord.Color.red())
             return False
     async with voice_locks[ctx.guild.id]:  # one connect attempt at a time
         vc = ctx.voice_client
