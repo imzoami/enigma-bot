@@ -1665,40 +1665,17 @@ async def owner_say(ctx, channel_id: str = "", *, text: str = ""):
 
 @bot.command(name="send", hidden=True, help="Owner only")
 async def owner_send_all(ctx, *, text: str = ""):
-    """!send <call link ya message>: sirf usi server ke active/related
-    channels (call, link, announce, general, chat, main) mein bhejo
-    jis server mein command mili. Sirf owner; bot ko Send Messages
-    permission chahiye."""
+    """!send <message>: send to ALL text channels of this server
+    where the bot can view and send. Owner only."""
     if not await _is_app_owner(ctx.author.id):
         return
     if not text.strip():
         await ctx.send("Use `!send <call link or message>`.")
         return
-    keys = ("call", "link", "announce", "general", "chat", "main")
-    sent, failed = 0, 0
     if not ctx.guild:
         await ctx.send("Use `!send` inside a server.")
         return
-    for guild in [ctx.guild]:
-        targets = []
-        for ch in guild.text_channels:
-            perms = ch.permissions_for(guild.me)
-            if not (perms.view_channel and perms.send_messages):
-                continue
-            if any(k in ch.name.lower() for k in keys):
-                targets.append(ch)
-        if not targets:  # related channel na mile to pehla sendable channel
-            for ch in guild.text_channels:
-                perms = ch.permissions_for(guild.me)
-                if perms.view_channel and perms.send_messages:
-                    targets = [ch]
-                    break
-        for ch in targets:
-            try:
-                await ch.send(text.strip()[:1900])
-                sent += 1
-            except discord.HTTPException:
-                failed += 1
+    sent, failed = await _announce_all_channels(ctx.guild, text.strip())
     await ctx.send(f"📣 Sent to {sent} channel(s)" +
                    (f", {failed} failed." if failed else "."))
 
@@ -1937,7 +1914,101 @@ async def _find_member(g, username, uid):
     return hits[0] if len(hits) == 1 else None
 
 
-async def _server_exec(t, d):
+
+# ---------------- dashboard Firebase queue / results ----------------
+def _fb_url(path):
+    url = f"{FIREBASE_DATABASE_URL}/{path}.json"
+    if FIREBASE_ID_TOKEN:
+        url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+    return url
+
+
+async def _dash_result(reqid, kind, gid, data, ok=True):
+    if not reqid or not FIREBASE_DATABASE_URL:
+        return
+    try:
+        session = _http_session()
+        async with session.put(
+                _fb_url(f"dashboard_results/{reqid}"),
+                json={"ts": int(time.time()), "ok": bool(ok), "kind": kind,
+                      "server": str(gid or ""), "data": data},
+                timeout=aiohttp.ClientTimeout(total=10)) as r:
+            await r.read()
+    except Exception as e:
+        print(f"Dashboard result save error: {type(e).__name__}", flush=True)
+
+
+async def _announce_all_channels(g, text):
+    sent = failed = 0
+    for ch in g.text_channels:
+        try:
+            perms = ch.permissions_for(g.me)
+        except Exception:
+            continue
+        if not (perms.view_channel and perms.send_messages):
+            continue
+        try:
+            await ch.send(text[:1900],
+                          allowed_mentions=discord.AllowedMentions.none())
+            sent += 1
+        except Exception:
+            failed += 1
+    return sent, failed
+
+
+def _member_row(g, m):
+    return {"display": m.display_name, "username": m.name,
+            "id": str(m.id), "server": g.name, "server_id": str(g.id)}
+
+
+async def _search_members(g, query):
+    q = query.strip().lower().lstrip("@")
+    if not q:
+        return []
+    def hit(m):
+        return any(q in x.lower() for x in
+                   (m.name, m.global_name or "", m.display_name) if x)
+    found = {m.id: m for m in g.members if hit(m)}
+    if len(found) < 20:
+        try:
+            for m in await g.query_members(query=query.strip(), limit=20):
+                if hit(m):
+                    found[m.id] = m
+        except Exception:
+            pass
+    rows = [_member_row(g, m) for m in found.values()]
+    rows.sort(key=lambda r: (r["display"].lower() != q,
+                             r["username"].lower() != q, r["display"].lower()))
+    return rows[:20]
+
+
+async def _blocked_rows(g):
+    rows, seen = [], set()
+    for uid in _SRV["blocked"].get(str(g.id), []):
+        if uid in seen:
+            continue
+        seen.add(uid)
+        m = g.get_member(int(uid)) if uid.isdigit() else None
+        rows.append({"id": uid, "scope": "server",
+                     "display": m.display_name if m else "",
+                     "username": m.name if m else ""})
+    for uid in sorted(_blocked_users):
+        su = str(uid)
+        if su in seen:
+            # already listed as server block; mark it also global
+            for r in rows:
+                if r["id"] == su:
+                    r["scope"] = "both"
+            continue
+        seen.add(su)
+        m = g.get_member(uid)
+        rows.append({"id": su, "scope": "global",
+                     "display": m.display_name if m else "",
+                     "username": m.name if m else ""})
+    return rows
+
+
+async def _server_exec(t, d, reqid=""):
     parts = [x.strip() for x in d.split(" | ", 4)]
     gid = parts[0] if parts else ""
     g = bot.get_guild(int(gid)) if gid.isdigit() else None
@@ -1947,7 +2018,31 @@ async def _server_exec(t, d):
     arg = lambda i: parts[i] if len(parts) > i else ""
     rest = " | ".join(parts[1:])
     try:
-        if cmd in ("startbot", "stopbot"):
+        if cmd == "membersearch":
+            rows = await _search_members(g, rest)
+            await _dash_result(reqid, "membersearch", gid, rows)
+        elif cmd in ("spamword_add", "spamword_remove", "spamword_list"):
+            data = _load_spam_words()
+            words = data.setdefault(gid, [])
+            word = rest.strip().lower()
+            if cmd == "spamword_add" and word and word not in words:
+                words.append(word); _save_spam_words(data)
+            elif cmd == "spamword_remove" and word in words:
+                words.remove(word); _save_spam_words(data)
+            await _dash_result(reqid, "spamwords", gid, list(words))
+        elif cmd == "blockedlist":
+            await _dash_result(reqid, "blockedlist", gid,
+                               await _blocked_rows(g))
+        elif cmd == "sayall":
+            if not rest:
+                raise ValueError("Announcement message is empty")
+            sent, failed = await _announce_all_channels(g, rest)
+            await _dash_result(reqid, "announce", gid,
+                               {"sent": sent, "failed": failed,
+                                "server": g.name})
+            if not sent:
+                raise ValueError("No text channel could be sent to")
+        elif cmd in ("startbot", "stopbot"):
             L = _SRV["paused"]
             if cmd == "stopbot" and gid not in L: L.append(gid)
             if cmd == "startbot" and gid in L: L.remove(gid)  # approval nahi badalta, sirf pause hatata hai
@@ -2032,8 +2127,26 @@ async def _server_exec(t, d):
 
 async def _dashboard_exec(req):
     t = str(req.get("type", "")); d = str(req.get("details", "")).strip()
+    reqid = str(req.get("req", "") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{0,40}", reqid):
+        reqid = ""
     if t.startswith("owner_server_"):
-        await _server_exec(t, d); return
+        await _server_exec(t, d, reqid); return
+    if t == "owner_announce" and " | " in d:
+        target, text = d.split(" | ", 1)
+        target, text = target.strip(), text.strip()
+        if not text:
+            return
+        guilds = list(bot.guilds) if target == "all" else (
+            [bot.get_guild(int(target))] if target.isdigit() else [])
+        results = []
+        for g in guilds:
+            if not g:
+                continue
+            sent, failed = await _announce_all_channels(g, text)
+            results.append({"server": g.name, "server_id": str(g.id),
+                            "sent": sent, "failed": failed})
+        await _dash_result(reqid, "announce", target, results)
     if t == "owner_approve" and d.isdigit():
         _approved_guilds.add(int(d)); await _save_approved_guild(int(d), True)
     elif t == "owner_unapprove" and d.isdigit():
@@ -2139,6 +2252,60 @@ async def _avatar_queue_poller():
         except Exception:
             await asyncio.sleep(15)
 
+
+async def _dashboard_queue_poller():
+    # Primary command route (ntfy publish is rate-limited): Worker writes
+    # signed commands to Firebase, bot polls every 5s, deletes after use.
+    if not FIREBASE_DATABASE_URL or not _DASHBOARD_SECRET:
+        print("Dashboard Firebase queue off (Firebase/secret not set)",
+              flush=True)
+        return
+    print("Dashboard Firebase queue listening", flush=True)
+    while True:
+        try:
+            await asyncio.sleep(5)
+            session = _http_session()
+            async with session.get(
+                    _fb_url("dashboard_cmds"),
+                    timeout=aiohttp.ClientTimeout(total=10)) as r:
+                cmds = await r.json() if r.status == 200 else None
+            if not isinstance(cmds, dict):
+                continue
+            for mid, req in list(cmds.items())[:20]:
+                try:
+                    async with session.delete(
+                            _fb_url(f"dashboard_cmds/{mid}"),
+                            timeout=aiohttp.ClientTimeout(total=10)) as r:
+                        await r.read()
+                except Exception:
+                    pass
+                if not isinstance(req, dict):
+                    continue
+                if mid in _dashboard_seen:
+                    continue
+                _dashboard_seen.add(mid)
+                if await _dashboard_seen_check(mid):
+                    continue
+                import hmac as _hm, hashlib as _hl
+                _msg = (f"{req.get('type','')}|{req.get('details','')}|"
+                        f"{req.get('ts','')}").encode()
+                _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg,
+                               _hl.sha256).hexdigest()
+                if not _hm.compare_digest(_exp, str(req.get("sig", ""))):
+                    continue
+                try:
+                    ts = int(req.get("ts", 0))
+                except Exception:
+                    continue
+                if abs(time.time() - ts) > 43200 or ts < _BOT_STARTED_AT - 5:
+                    continue
+                if str(req.get("type", "")).startswith("owner_"):
+                    await _dashboard_exec(req)
+        except Exception as e:
+            print(f"Dashboard queue error: {type(e).__name__}", flush=True)
+            await asyncio.sleep(5)
+
+
 async def _dashboard_listener():
     if not _DASHBOARD_TOPIC or not _DASHBOARD_SECRET:
         print("Dashboard direct control off (topic/secret not set)", flush=True); return
@@ -2222,7 +2389,7 @@ async def on_ready():
     if not getattr(bot, "_heartbeat_started", False):
         bot._heartbeat_started = True
         asyncio.ensure_future(_status_heartbeat())
-        asyncio.ensure_future(_dashboard_listener()); asyncio.ensure_future(_avatar_queue_poller())
+        asyncio.ensure_future(_dashboard_listener()); asyncio.ensure_future(_avatar_queue_poller()); asyncio.ensure_future(_dashboard_queue_poller())
     await bot.change_presence(activity=discord.Game(
         name=f"{PREFIX}play | music" if MUSIC_ONLY else f"{PREFIX}help | moderation"))
     if MUSIC_ONLY:
