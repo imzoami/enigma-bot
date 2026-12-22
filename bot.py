@@ -1119,6 +1119,7 @@ async def _safe_delete_message(message, what="spam") -> bool:
             print(f"{what} delete skip: bot ke paas Manage Messages nahi "
                   f"guild={key[0]} channel={key[1]} — role/channel "
                   f"permission mein 'Manage Messages' on karo", flush=True)
+            _record_recent_error(f"Permission missing: Manage Messages ({what} delete skipped)", getattr(guild, "name", ""), getattr(channel, "name", ""), "", what)
 
     try:
         me = getattr(guild, "me", None)
@@ -1551,6 +1552,9 @@ _blocked_users = set()
 _MAINTENANCE = {"on": False}
 _RECENT_COMMANDS = []
 _RECENT_ERRORS = []
+def _record_recent_error(error, guild="", channel="", user="", command=""):
+    _RECENT_ERRORS.append({"error": str(error)[:200], "guild": str(guild or ""), "channel": str(channel or ""), "user": str(user or ""), "command": str(command or ""), "ts": int(time.time())})
+    del _RECENT_ERRORS[:-20]
 _heartbeat_fails = [0]
 _blocked_loaded = False
 
@@ -2438,6 +2442,7 @@ def _audit_guild_permissions(guild):
     if missing:
         print(f"PERMISSION ERROR guild={guild.id} ({guild.name}): "
               f"bot is missing: {', '.join(missing)}", flush=True)
+        _record_recent_error(f"Permission missing: {', '.join(missing)}", guild.name)
     else:
         print(f"Permissions OK guild={guild.id} ({guild.name})", flush=True)
 
@@ -5745,6 +5750,7 @@ async def ensure_voice(ctx) -> bool:
             print(f"Voice permission missing guild={ctx.guild.id} "
                   f"channel={channel.id} connect={perms.connect} "
                   f"speak={perms.speak}", flush=True)
+            _record_recent_error("Permission missing: Connect/Speak in voice channel", ctx.guild.name, getattr(channel, "name", ""), str(ctx.author), "play")
             await _send_music_embed(
                 ctx, "Permission Needed",
                 "I need Connect and Speak permission in this voice channel.",
