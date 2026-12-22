@@ -1963,7 +1963,7 @@ async def _save_ann_channels(gid, ids):
 async def _announce_all_channels(g, text):
     sent = failed = 0
     saved=await _saved_ann_channels(g.id)
-    channels=[c for c in g.text_channels if str(c.id) in saved] if saved else g.text_channels
+    channels=[c for c in g.text_channels if str(c.id) in saved]
     for ch in channels:
         try:
             perms = ch.permissions_for(g.me)
