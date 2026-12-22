@@ -1942,9 +1942,29 @@ async def _dash_result(reqid, kind, gid, data, ok=True):
         print(f"Dashboard result save error: {type(e).__name__}", flush=True)
 
 
+async def _saved_ann_channels(gid):
+    try:
+        import aiohttp
+        url=f"{FIREBASE_DATABASE_URL}/saved_ann_channels/{gid}.json"
+        if FIREBASE_ID_TOKEN: url+="?auth="+urllib.parse.quote(FIREBASE_ID_TOKEN)
+        async with aiohttp.ClientSession() as ses:
+            async with ses.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
+                v=await r.json() if r.status==200 else None
+        return [str(x) for x in v] if isinstance(v,list) else []
+    except Exception:
+        return []
+async def _save_ann_channels(gid, ids):
+    import aiohttp
+    url=f"{FIREBASE_DATABASE_URL}/saved_ann_channels/{gid}.json"
+    if FIREBASE_ID_TOKEN: url+="?auth="+urllib.parse.quote(FIREBASE_ID_TOKEN)
+    async with aiohttp.ClientSession() as ses:
+        async with ses.put(url, json=ids, timeout=aiohttp.ClientTimeout(total=8)) as r:
+            return r.status==200
 async def _announce_all_channels(g, text):
     sent = failed = 0
-    for ch in g.text_channels:
+    saved=await _saved_ann_channels(g.id)
+    channels=[c for c in g.text_channels if str(c.id) in saved] if saved else g.text_channels
+    for ch in channels:
         try:
             perms = ch.permissions_for(g.me)
         except Exception:
@@ -2136,6 +2156,16 @@ async def _dashboard_exec(req):
         reqid = ""
     if t.startswith("owner_server_"):
         await _server_exec(t, d, reqid); return
+    if t in ("owner_annchannels_add","owner_annchannels_remove","owner_annchannels_list") and " | " in d:
+        gid, cid = [x.strip() for x in d.split(" | ",1)]
+        if gid.isdigit():
+            ids=await _saved_ann_channels(gid)
+            if t.endswith("_add") and cid.isdigit() and cid not in ids: ids.append(cid); await _save_ann_channels(gid,ids)
+            if t.endswith("_remove") and cid in ids: ids.remove(cid); await _save_ann_channels(gid,ids)
+            g=bot.get_guild(int(gid))
+            rows=[{"id":i,"name":(g.get_channel(int(i)).name if g and g.get_channel(int(i)) else "Unknown")} for i in ids]
+            await _dash_result(reqid,"annchannels",gid,rows)
+        return
     if t == "owner_announce" and " | " in d:
         target, text = d.split(" | ", 1)
         target, text = target.strip(), text.strip()
