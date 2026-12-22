@@ -2175,8 +2175,28 @@ async def _dashboard_exec(req):
                 ch = bot.get_channel(int(target.strip()))
                 if ch: await ch.send(text.strip()[:1900], allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
             else:
-                user = bot.get_user(int(target.strip())) or await bot.fetch_user(int(target.strip()))
-                if user: await user.send(text.strip()[:1900])
+                try:
+                    user = bot.get_user(int(target.strip())) or await bot.fetch_user(int(target.strip()))
+                    if not user:
+                        raise ValueError("User not found")
+                    await user.send(text.strip()[:1900])
+                    await _save_dm(user.id, user.display_name,
+                                   text.strip(), "out")
+                    await _dash_result(reqid, "dm", "",
+                                       {"sent": True, "user_id": str(user.id),
+                                        "name": user.display_name})
+                except discord.Forbidden:
+                    await _dash_result(reqid, "dm", "",
+                                       {"sent": False,
+                                        "error": "Discord blocked the DM. The user may have DMs closed or no mutual server."},
+                                       ok=False)
+                    print("Dashboard DM failed: Forbidden", flush=True)
+                except Exception as e:
+                    await _dash_result(reqid, "dm", "",
+                                       {"sent": False,
+                                        "error": f"{type(e).__name__}: {e}"},
+                                       ok=False)
+                    print(f"Dashboard DM failed: {type(e).__name__}", flush=True)
     elif t == "owner_changepin" and len(d) >= 4:
         if not FIREBASE_DATABASE_URL:
             print("Dashboard changepin FAILED: FIREBASE_DATABASE_URL set nahi hai", flush=True)
@@ -2231,14 +2251,34 @@ async def _dashboard_seen_check(mid):
     return False
 
 
-async def _forward_dm(message):
+async def _save_dm(user_id, name, text, direction="in"):
+    # DM chat for owner dashboard via Firebase (ntfy publish is rate-limited
+    # and silently dropped DMs). Owner-only read through the Worker.
+    if not FIREBASE_DATABASE_URL or not str(text).strip():
+        return False
+    ts = int(time.time())
+    mid = f"{ts}-{user_id}-{direction}-{os.urandom(4).hex()}"
+    payload = {"type": "dm_inbox", "ts": ts, "user_id": str(user_id),
+               "name": str(name)[:80], "text": str(text)[:1000],
+               "direction": direction}
     try:
-        payload={"type":"dm_inbox","ts":int(time.time()),"user_id":str(message.author.id),
-                 "name":message.author.display_name,"text":message.content[:500]}
-        session=_http_session()
-        async with session.post(f"https://ntfy.adminforge.de/{_DM_TOPIC or _STATUS_TOPIC}", json=payload, timeout=aiohttp.ClientTimeout(total=5)) as r:
+        session = _http_session()
+        async with session.put(_fb_url(f"dm_inbox/{mid}"), json=payload,
+                               timeout=aiohttp.ClientTimeout(total=10)) as r:
             await r.read()
-    except Exception: pass
+            if r.status != 200:
+                print(f"DM inbox save HTTP {r.status}", flush=True)
+                return False
+        return True
+    except Exception as e:
+        print(f"DM inbox save error: {type(e).__name__}", flush=True)
+        return False
+
+
+async def _forward_dm(message):
+    if message.content.strip():
+        await _save_dm(message.author.id, message.author.display_name,
+                       message.content, "in")
 
 
 async def _avatar_queue_poller():
