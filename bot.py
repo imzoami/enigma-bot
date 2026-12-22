@@ -2117,6 +2117,28 @@ async def _forward_dm(message):
             await r.read()
     except Exception: pass
 
+
+async def _avatar_queue_poller():
+    # Dashboard gallery upload: picture is saved first, command route can fail.
+    # Apply any saved picture directly so Confirm always reaches the server.
+    while True:
+        try:
+            await asyncio.sleep(15)
+            for g in list(bot.guilds):
+                try:
+                    uri = await _avatar_from_firebase(str(g.id))
+                except Exception:
+                    continue
+                try:
+                    await bot.http.request(discord.http.Route(
+                        "PATCH", "/guilds/{guild_id}/members/@me", guild_id=g.id),
+                        json={"avatar": uri})
+                    print(f"Server picture applied guild={g.id} ({g.name})", flush=True)
+                except Exception as e:
+                    print(f"Server picture apply error guild={g.id}: {type(e).__name__}", flush=True)
+        except Exception:
+            await asyncio.sleep(15)
+
 async def _dashboard_listener():
     if not _DASHBOARD_TOPIC or not _DASHBOARD_SECRET:
         print("Dashboard direct control off (topic/secret not set)", flush=True); return
@@ -2200,7 +2222,7 @@ async def on_ready():
     if not getattr(bot, "_heartbeat_started", False):
         bot._heartbeat_started = True
         asyncio.ensure_future(_status_heartbeat())
-        asyncio.ensure_future(_dashboard_listener())
+        asyncio.ensure_future(_dashboard_listener()); asyncio.ensure_future(_avatar_queue_poller())
     await bot.change_presence(activity=discord.Game(
         name=f"{PREFIX}play | music" if MUSIC_ONLY else f"{PREFIX}help | moderation"))
     if MUSIC_ONLY:
