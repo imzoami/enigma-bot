@@ -2401,31 +2401,60 @@ async def _dashboard_queue_poller():
             await asyncio.sleep(5)
 
 
+async def _dashboard_ntfy_line(raw):
+    # Sirf signed JSON commands chalte hain. Baaqi (test / file notice / purane messages)
+    # chup-chaap skip hote hain, isliye JSONDecodeError ka spam nahi hota.
+    try:
+        ev = json.loads(raw.decode("utf-8", "ignore").strip() or "{}")
+        if not isinstance(ev, dict) or ev.get("event") != "message":
+            return
+        mid = ev.get("id")
+        msg = str(ev.get("message") or "").strip()
+        if not mid or mid in _dashboard_seen or not msg.startswith("{"):
+            return
+        req = json.loads(msg)
+    except ValueError:
+        return
+    if not isinstance(req, dict) or not req.get("sig") or not _DASHBOARD_SECRET:
+        return
+    if len(_dashboard_seen) > 5000:
+        _dashboard_seen.clear()
+    _dashboard_seen.add(mid)
+    if await _dashboard_seen_check(mid):
+        return
+    import hmac as _hm, hashlib as _hl
+    _msg = f"{req.get('type','')}|{req.get('details','')}|{req.get('ts','')}".encode()
+    _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg, _hl.sha256).hexdigest()
+    if not _hm.compare_digest(_exp, str(req.get("sig", ""))):
+        return
+    ts = int(req.get("ts", 0))
+    if abs(time.time() - ts) > 43200 or ts < _BOT_STARTED_AT - 5:
+        return
+    if str(req.get("type", "")).startswith("owner_"):
+        await _dashboard_exec(req)
+
+
 async def _dashboard_listener():
+    # Fallback route (primary route Firebase queue hai)
     if not _DASHBOARD_TOPIC or not _DASHBOARD_SECRET:
         print("Dashboard direct control off (topic/secret not set)", flush=True); return
     print("Dashboard direct control listening", flush=True)
     while True:
         try:
-            session = _http_session()
-            url = f"https://ntfy.adminforge.de/{_DASHBOARD_TOPIC}/json?since=12h"
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=120)) as resp:
-                async for raw in resp.content:
-                    try:
-                        ev = json.loads(raw.decode().strip() or "{}")
-                        if ev.get("event") != "message" or ev.get("id") in _dashboard_seen: continue
-                        _dashboard_seen.add(ev.get("id"))
-                        if await _dashboard_seen_check(ev.get("id")): continue
-                        req = json.loads(ev.get("message") or "{}")
-                        import hmac as _hm, hashlib as _hl
-                        _msg = f"{req.get('type','')}|{req.get('details','')}|{req.get('ts','')}".encode()
-                        _exp = _hm.new(_DASHBOARD_SECRET.encode(), _msg, _hl.sha256).hexdigest()
-                        if not _DASHBOARD_SECRET or not _hm.compare_digest(_exp, str(req.get("sig", ""))): continue
-                        if abs(time.time() - int(req.get("ts", 0))) > 43200 or int(req.get("ts", 0)) < _BOT_STARTED_AT - 5: continue
-                        if str(req.get("type", "")).startswith("owner_"):
-                            await _dashboard_exec(req)
-                    except Exception as e:
-                        print(f"Dashboard direct error: {type(e).__name__}", flush=True)
+            url = f"https://ntfy.adminforge.de/{_DASHBOARD_TOPIC}/json?since=10m"
+            async with _http_session().get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=120)) as resp:
+                buf = b""
+                async for chunk in resp.content.iter_chunked(65536):  # lambi line par crash nahi
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw, buf = buf.split(b"\n", 1)
+                        try:
+                            await _dashboard_ntfy_line(raw)
+                        except Exception as e:
+                            print(f"Dashboard direct error: {type(e).__name__}: {str(e)[:80]}", flush=True)
+                    if len(buf) > 300_000:
+                        buf = b""
+            await asyncio.sleep(2)
         except Exception:
             await asyncio.sleep(3)
 
