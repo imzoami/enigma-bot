@@ -1102,6 +1102,7 @@ def _bare_play_command_text(rest: str):
 
 
 _delete_warned_at: dict = {}
+_delete_backoff_until = [0.0]  # Discord 429 ke baad delete try rokne ka time
 
 
 async def _safe_delete_message(message, what="spam") -> bool:
@@ -1110,6 +1111,9 @@ async def _safe_delete_message(message, what="spam") -> bool:
     minute mein, per channel) saaf hint print hota hai. True = delete hua."""
     guild = getattr(message, "guild", None)
     channel = getattr(message, "channel", None)
+    author = getattr(message, "author", None)
+    if time.time() < _delete_backoff_until[0]:
+        return False  # 429 backoff: try rokna hai, warna limit lambi hogi
 
     def _warn_no_permission():
         key = (getattr(guild, "id", 0), getattr(channel, "id", 0))
@@ -1135,8 +1139,21 @@ async def _safe_delete_message(message, what="spam") -> bool:
         _warn_no_permission()
         return False
     except discord.HTTPException as e:
-        print(f"{what} delete failed guild={getattr(guild, 'id', 0)}: {e}",
+        # Fail log mein user + channel lazmi (Umair, 2026-12-24): pehle
+        # sirf guild aata tha, spammer ka naam pata hi nahi chalta tha.
+        print(f"{what} delete failed guild={getattr(guild, 'id', 0)} "
+              f"channel={getattr(channel, 'id', 0)} "
+              f"({getattr(channel, 'name', '')}) "
+              f"user={getattr(author, 'id', 0)} ({author}): {e}",
               flush=True)
+        _record_recent_error(
+            f"{what} delete failed: {e}", getattr(guild, "name", ""),
+            getattr(channel, "name", ""), str(author or ""), what)
+        if getattr(e, "status", None) == 429:
+            _retry = getattr(e, "retry_after", None) or 120
+            _delete_backoff_until[0] = time.time() + max(60, min(300, _retry))
+            print(f"Delete backoff ON {int(_delete_backoff_until[0]-time.time())}s "
+                  f"(Discord 429 rate-limit)", flush=True)
         return False
 
 
@@ -1980,6 +1997,117 @@ async def _announce_all_channels(g, text):
     return sent, failed
 
 
+# ---------------- OA staff call-link auto repeat ----------------
+# Umair 2026-12-24: OA staff jab call link post kare to bot exact wahi
+# message selected (saved announcement) channels mein auto repeat kare.
+# Sirf call link wali post repeat hogi; staff ke dusre @everyone/@here
+# messages (list waghera) repeat NAHI honge. Call link ki pehchan:
+# voice channel ka mention <#id> ya discord.com/channels/<guild>/<id>
+# link jo asal mein voice channel ho (Discord usi par green Join Voice
+# card dikhata hai, OA-LIVE-CALL 1326775686668619816 par check hua).
+# Band karna ho to env CALL_LINK_REPEAT=0.
+CALL_LINK_REPEAT = os.environ.get("CALL_LINK_REPEAT", "1").strip().lower() not in ("0", "false", "no", "off")
+CALL_LINK_GUILD_ID = 1325525717034733679  # OA TRICK GROUP
+# 2026-12-24 ko Discord member list se mili OA staff list (numeric IDs
+# screen par nahi dikhte, is liye username; username unique hota hai).
+# In ke ilawa staff role/permission wala member bhi staff mana jayega
+# (is_staff), taake offline/new staff miss na ho.
+CALL_LINK_STAFF_USERNAMES = {
+    "onlyyasif", "tehmii0069",          # OWNER
+    "oyeparvez_41251",                   # CEO
+    "khawar10968", "muskan083508",       # ADMIN
+    "haseeb1779", "naiirobii", "billa804.",  # HOST
+    "shoni22._68308",                    # SPECIAL
+}
+_call_repeat_seen: dict = {}  # (guild_id, content) -> last repeat time
+
+
+def _call_link_channel_ids(content: str, guild_id) -> list:
+    """Message mein se call (voice) channel ke candidate IDs.
+    <#id> mention aur apne hi guild ka channels link; dusre guild ka
+    link ignore hoga."""
+    ids = []
+    for m in re.finditer(r"<#(\d{15,25})>", content or ""):
+        if m.group(1) not in ids:
+            ids.append(m.group(1))
+    for m in re.finditer(
+            r"discord(?:app)?\.com/channels/(\d{15,25})/(\d{15,25})",
+            content or ""):
+        if m.group(1) == str(guild_id) and m.group(2) not in ids:
+            ids.append(m.group(2))
+    return ids
+
+
+def _is_call_link_staff(member) -> bool:
+    name = (getattr(member, "name", "") or "").lower()
+    return name in CALL_LINK_STAFF_USERNAMES or is_staff(member)
+
+
+def _voice_call_ids(message) -> list:
+    """Message mein asal voice channel ke IDs (text channel mention
+    call link nahi hai)."""
+    guild = getattr(message, "guild", None)
+    if not guild:
+        return []
+    out = []
+    for cid in _call_link_channel_ids(message.content or "", guild.id):
+        if isinstance(guild.get_channel(int(cid)), discord.VoiceChannel):
+            out.append(cid)
+    return out
+
+
+async def _repeat_call_link(message):
+    """OA staff ki call-link post selected channels mein exact repeat.
+    Return (sent, failed) agar repeat hua, warna None (koi action nahi).
+    Source channel skip hota hai; same post 120s ke andar dobara repeat
+    nahi hoti (staff khud kai channels mein post kare to bot spam na
+    kare). Selected channels = saved announcement channels; koi save
+    na ho to kahin nahi jayegi (announcement wala hi rule)."""
+    guild = getattr(message, "guild", None)
+    if not CALL_LINK_REPEAT or not guild or guild.id != CALL_LINK_GUILD_ID:
+        return None
+    if getattr(message.author, "bot", False):
+        return None
+    content = (message.content or "").strip()
+    if not content or content.startswith(PREFIX):
+        return None
+    if not _is_call_link_staff(message.author):
+        return None
+    voice_ids = _voice_call_ids(message)
+    if not voice_ids:
+        return None
+    key = (guild.id, content)
+    now = time.time()
+    if now - _call_repeat_seen.get(key, 0) < 120:
+        return None
+    _call_repeat_seen[key] = now
+    if len(_call_repeat_seen) > 256:
+        _call_repeat_seen.clear()
+        _call_repeat_seen[key] = now
+    saved = await _saved_ann_channels(guild.id)
+    sent = failed = 0
+    for ch in guild.text_channels:
+        if str(ch.id) not in saved or ch.id == message.channel.id:
+            continue
+        try:
+            perms = ch.permissions_for(guild.me)
+        except Exception:
+            continue
+        if not (perms.view_channel and perms.send_messages):
+            continue
+        try:
+            await ch.send(content[:1900],
+                          allowed_mentions=discord.AllowedMentions(
+                              everyone=True, users=False, roles=False))
+            sent += 1
+        except Exception:
+            failed += 1
+    print(f"Call link repeat guild={guild.id} user={message.author.id} "
+          f"source_channel={message.channel.id} voice={','.join(voice_ids)} "
+          f"sent={sent} failed={failed}", flush=True)
+    return sent, failed
+
+
 def _member_row(g, m):
     return {"display": m.display_name, "username": m.name,
             "id": str(m.id), "server": g.name, "server_id": str(g.id)}
@@ -2506,6 +2634,125 @@ def _audit_guild_permissions(guild):
         print(f"Permissions OK guild={guild.id} ({guild.name})", flush=True)
 
 
+# ---- Bot mute/unmute + permission change log (Umair, 2026-12-24) ----
+# Kuch servers mein bot mute kiya gaya tha aur pata nahi chala. Ab voice
+# server-mute, timeout (text mute), channel permission overwrite aur
+# role permission/role change — remove ho ya wapas mile — console mein
+# "BOT ACCESS" line aur dashboard Recent Errors mein record hoga.
+# Music code ko kuch nahi kiya; ye alag listeners hain.
+_BOT_ACCESS_PERMS = [
+    ("View Channel", "view_channel"),
+    ("Send Messages", "send_messages"),
+    ("Manage Messages", "manage_messages"),
+    ("Timeout Members", "moderate_members"),
+    ("Connect (voice)", "connect"),
+    ("Speak (voice)", "speak"),
+    ("Embed Links", "embed_links"),
+    ("Read Message History", "read_message_history"),
+]
+
+
+def _bot_access_log(kind, guild, channel="", detail=""):
+    print(f"BOT ACCESS {kind} guild={getattr(guild, 'id', 0)} "
+          f"({getattr(guild, 'name', '')})"
+          + (f" channel={channel}" if channel else "")
+          + (f" {detail}" if detail else ""), flush=True)
+    _record_recent_error(f"Bot {kind}" + (f": {detail}" if detail else ""),
+                         getattr(guild, "name", ""), channel, "",
+                         "bot-access")
+
+
+def _perm_diff(before_perms, after_perms):
+    lost, gained = [], []
+    for label, attr in _BOT_ACCESS_PERMS:
+        b = bool(getattr(before_perms, attr, False))
+        a = bool(getattr(after_perms, attr, False))
+        if b and not a:
+            lost.append(label)
+        elif a and not b:
+            gained.append(label)
+    return lost, gained
+
+
+@bot.listen("on_voice_state_update")
+async def _bot_voice_mute_log(member, before, after):
+    if bot.user is None or member.id != bot.user.id:
+        return
+    if bool(getattr(before, "mute", False)) == bool(getattr(after, "mute", False)):
+        return
+    ch = after.channel or before.channel
+    kind = "voice MUTED" if getattr(after, "mute", False) else "voice UNMUTED"
+    _bot_access_log(kind, member.guild,
+                    getattr(ch, "name", "") if ch else "",
+                    f"channel_id={getattr(ch, 'id', 0)}")
+
+
+@bot.listen("on_member_update")
+async def _bot_member_mute_role_log(before, after):
+    if bot.user is None or after.id != bot.user.id:
+        return
+    a_out = getattr(after, "timed_out_until", None)
+    def _timed_out(m):
+        fn = getattr(m, "is_timed_out", None)
+        return bool(fn()) if callable(fn) else bool(getattr(m, "timed_out_until", None))
+    if _timed_out(before) != _timed_out(after):
+        if a_out:
+            _bot_access_log("text MUTED (timeout)", after.guild, "",
+                            f"until={a_out}")
+        else:
+            _bot_access_log("text UNMUTED (timeout removed)", after.guild)
+    b_roles = {r.id: r.name for r in getattr(before, "roles", [])}
+    a_roles = {r.id: r.name for r in getattr(after, "roles", [])}
+    removed = [b_roles[i] for i in b_roles if i not in a_roles]
+    added = [a_roles[i] for i in a_roles if i not in b_roles]
+    if removed:
+        _bot_access_log("role REMOVED", after.guild, "",
+                        "roles=" + ", ".join(removed))
+        _audit_guild_permissions(after.guild)
+    if added:
+        _bot_access_log("role ADDED", after.guild, "",
+                        "roles=" + ", ".join(added))
+        _audit_guild_permissions(after.guild)
+
+
+@bot.listen("on_guild_channel_update")
+async def _bot_channel_perm_log(before, after):
+    guild = getattr(after, "guild", None)
+    me = getattr(guild, "me", None) if guild else None
+    if me is None:
+        return
+    try:
+        lost, gained = _perm_diff(before.permissions_for(me),
+                                  after.permissions_for(me))
+    except Exception:  # noqa: BLE001
+        return
+    if lost:
+        _bot_access_log("channel permission REMOVED", guild,
+                        getattr(after, "name", ""),
+                        f"channel_id={after.id} lost={', '.join(lost)}")
+    if gained:
+        _bot_access_log("channel permission RESTORED", guild,
+                        getattr(after, "name", ""),
+                        f"channel_id={after.id} gained={', '.join(gained)}")
+
+
+@bot.listen("on_guild_role_update")
+async def _bot_role_perm_log(before, after):
+    guild = getattr(after, "guild", None)
+    me = getattr(guild, "me", None) if guild else None
+    if me is None or after.id not in {r.id for r in getattr(me, "roles", [])}:
+        return
+    lost, gained = _perm_diff(before.permissions, after.permissions)
+    if lost:
+        _bot_access_log("role permission REMOVED", guild, "",
+                        f"role={after.name} lost={', '.join(lost)}")
+        _audit_guild_permissions(guild)
+    if gained:
+        _bot_access_log("role permission RESTORED", guild, "",
+                        f"role={after.name} gained={', '.join(gained)}")
+        _audit_guild_permissions(guild)
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} | prefix commands only, no slash list")
@@ -2689,6 +2936,17 @@ async def on_message(message: discord.Message):
         await _safe_delete_message(message, "Spam word")
         await _send_spam_warning(message, "⚠️ No spamming.")
         return
+    # OA staff call-link post: exact wahi message selected channels
+    # mein auto repeat (Umair 2026-12-24). Anti-spam/AI se pehle hai
+    # taake staff ki call post repeat-spam mein delete na ho aur bot
+    # us par AI reply na kare; repeat ho jaye to yahin return.
+    _call_post = bool(_voice_call_ids(message)) and _is_call_link_staff(member) \
+        and message.guild.id == CALL_LINK_GUILD_ID
+    try:
+        if await _repeat_call_link(message) is not None:
+            return
+    except Exception as e:
+        print(f"Call link repeat error: {type(e).__name__}: {e}", flush=True)
     # Staff/hosts call link repeat kar sakte hain, lekin same message
     # repeat spam sab par lagega, staff par bhi (Umair, 2026-12-20).
     _staff = isinstance(member, discord.Member) and (is_mod(member) or is_staff(member))
@@ -2696,7 +2954,7 @@ async def on_message(message: discord.Message):
                                 message.content.strip().lower())) and \
         await _is_app_owner(member.id)
     _is_link = "http://" in message.content or "https://" in message.content
-    if isinstance(member, discord.Member) and not (_staff and _is_link):
+    if isinstance(member, discord.Member) and not (_staff and _is_link) and not _call_post:
         now = time.time()
         spam_key = (message.guild.id, member.id)
         times = msg_times[spam_key]
