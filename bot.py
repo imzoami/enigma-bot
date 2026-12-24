@@ -1198,14 +1198,108 @@ async def _ai_send(message: discord.Message, text: str):
     return sent
 
 
+# Specific saved AI replies (Umair, 2026-12-24): AI chat mein koi
+# owner/Asif ka naam likhe ya win/lose maange to OpenAI ki jagah sirf
+# ye saved replies aayenge, dono bari bari (1 phir 2, phir 1...).
+_SPECIFIC_AI_REPLIES = {
+    "owner": (
+        "Oyaaa Zalim Chup kar ka play karo",
+        "Hmara Owner to bohat masoom ha",
+    ),
+    "win_lose": (
+        "Papa ne bola hai kisi ko win/lose nahi dena, chup karke play karo",
+        "Agr win chahiya to pahla Owner sa permission loo",
+    ),
+}
+_specific_ai_reply_next = {"owner": 0, "win_lose": 0}
+# Owner dashboard se add kiye gaye specific replies: trigger -> replies.
+# File mein save hote hain taake restart ke baad bhi rahen.
+SPECIFIC_AI_FILE = os.environ.get(
+    "SPECIFIC_AI_REPLIES_FILE",
+    os.path.join(BASE_DIR, "specific_ai_replies.json"))
+_custom_specific_replies: dict[str, list[str]] = {}
+_custom_specific_next: dict[str, int] = {}
+
+
+def _specific_trigger_key(trigger: str) -> str:
+    return " ".join(str(trigger or "").strip().lower().split())
+
+
+def _specific_replies_load():
+    global _custom_specific_replies
+    try:
+        with open(SPECIFIC_AI_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        rows = data.get("custom") if isinstance(data, dict) else None
+        if not isinstance(rows, dict):
+            rows = {}
+        _custom_specific_replies = {
+            _specific_trigger_key(k): [str(x)[:500] for x in v if str(x).strip()][:5]
+            for k, v in rows.items()
+            if _specific_trigger_key(k) and isinstance(v, list)
+            and any(str(x).strip() for x in v)
+        }
+    except (OSError, ValueError, TypeError):
+        _custom_specific_replies = {}
+
+
+def _specific_replies_save():
+    _save_json_background(SPECIFIC_AI_FILE,
+                          {"custom": _custom_specific_replies})
+
+
+_specific_replies_load()
+_OWNER_NAME_RE = re.compile(r"\b(owner|asif)\b", re.I)
+_WIN_LOSE_REQUEST_RES = (
+    re.compile(r"\b(mujhe|muja|mujhy|mjhe|mujhko|give me|i want|i need|want|need)\b"
+               r"[^.!?]{0,40}\b(win|lose)\b", re.I),
+    re.compile(r"\b(win|lose)\b[^.!?]{0,25}\b"
+               r"(do|de do|dedo|de|chahiya|chahiye|please|plz|give)\b", re.I),
+)
+
+
+def _specific_ai_reply(text: str):
+    """Saved reply ya None.
+
+    Pehle owner dashboard wale custom triggers (sab se lamba trigger
+    pehle, taake zyada specific wala jeete), phir built-in win/lose,
+    phir owner/Asif. Replies bari bari aati hain.
+    """
+    t = " ".join(str(text or "").lower().split())
+    for trigger in sorted(_custom_specific_replies, key=len, reverse=True):
+        # Har trigger comma se alag naam/words ho sakte hain:
+        # "owner, asif" matlab in mein se koi bhi aaye to reply.
+        for part in [x.strip() for x in trigger.split(",") if x.strip()]:
+            if re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", t):
+                replies = _custom_specific_replies[trigger]
+                idx = _custom_specific_next.get(trigger, 0) % len(replies)
+                _custom_specific_next[trigger] = idx + 1
+                return replies[idx]
+    if any(rx.search(t) for rx in _WIN_LOSE_REQUEST_RES):
+        category = "win_lose"
+    elif _OWNER_NAME_RE.search(t):
+        category = "owner"
+    else:
+        return None
+    replies = _SPECIFIC_AI_REPLIES[category]
+    idx = _specific_ai_reply_next[category] % len(replies)
+    _specific_ai_reply_next[category] += 1
+    return replies[idx]
+
+
+def _specific_rows():
+    rows = [
+        {"trigger": "owner, asif", "replies": list(_SPECIFIC_AI_REPLIES["owner"]),
+         "builtin": True},
+        {"trigger": "win / lose maangna",
+         "replies": list(_SPECIFIC_AI_REPLIES["win_lose"]), "builtin": True},
+    ]
+    rows += [{"trigger": k, "replies": list(v), "builtin": False}
+             for k, v in sorted(_custom_specific_replies.items())]
+    return rows
+
+
 async def ai_reply(message: discord.Message, user_text: str):
-    if not OPENAI_API_KEY:
-        try:
-            await message.reply("⚠️ AI chat is not set up yet. Please try again later.",
-                                allowed_mentions=NO_PING, mention_author=False)
-        except discord.HTTPException:
-            pass
-        return
     uid = message.author.id
     user_text = user_text.strip()
     if not user_text:
@@ -1222,6 +1316,21 @@ async def ai_reply(message: discord.Message, user_text: str):
         return
     _ai_last[scope] = now
     is_dm = message.guild is None
+    specific = _specific_ai_reply(user_text)
+    if specific:
+        # Saved reply: OpenAI call nahi hogi, jawab bilkul wahi hoga.
+        _ai_add(scope, uid, user_text[:4000], specific, is_dm,
+                str(getattr(message.author, "display_name", "") or ""),
+                str(getattr(message.author, "name", "") or ""))
+        await _ai_send(message, specific)
+        return
+    if not OPENAI_API_KEY:
+        try:
+            await message.reply("⚠️ AI chat is not set up yet. Please try again later.",
+                                allowed_mentions=NO_PING, mention_author=False)
+        except discord.HTTPException:
+            pass
+        return
     async with _ai_locks[scope]:
         # Typing indicator background mein: us ki API call AI request
         # ko rok kar reply late na kare.
@@ -1947,6 +2056,40 @@ async def _save_ann_channels(gid, ids):
     async with aiohttp.ClientSession() as ses:
         async with ses.put(url, json=ids, timeout=aiohttp.ClientTimeout(total=8)) as r:
             return r.status==200
+# Broadcast (announcement / call-link repeat) pacing, 2026-12-24:
+# 429 ke doran bot 5 channels par foran try karke sab fail kar deta tha
+# (14:03 card, 14:10 repeat). Ab broadcast sends ke darmiyan chhota gap
+# hai, aur 429 aaye to Discord ke retry_after tak ruk kar sirf ek retry
+# hoti hai — limit unlimited nahi hoti, lekin message zaya bhi nahi hota.
+_broadcast_last_send = [0.0]
+_BROADCAST_GAP = 1.1
+
+
+async def _broadcast_send(ch, content):
+    for attempt in (0, 1):
+        gap = _BROADCAST_GAP - (time.time() - _broadcast_last_send[0])
+        if gap > 0:
+            await asyncio.sleep(gap)
+        try:
+            await ch.send(content[:1900],
+                          allowed_mentions=discord.AllowedMentions(
+                              everyone=True, users=False, roles=False))
+            _broadcast_last_send[0] = time.time()
+            return True
+        except Exception as e:
+            _broadcast_last_send[0] = time.time()
+            if attempt == 0 and getattr(e, "status", None) == 429:
+                wait = getattr(e, "retry_after", None) or 30
+                wait = max(1.0, min(120.0, float(wait)))
+                print(f"Broadcast 429 rate-limit, {wait:.0f}s ruk kar "
+                      f"ek retry (channel={getattr(ch, 'id', '?')})",
+                      flush=True)
+                await asyncio.sleep(wait)
+                continue
+            raise
+    return False
+
+
 async def _announce_all_channels(g, text):
     sent = failed = 0
     saved=await _saved_ann_channels(g.id)
@@ -1959,8 +2102,7 @@ async def _announce_all_channels(g, text):
         if not (perms.view_channel and perms.send_messages):
             continue
         try:
-            await ch.send(text[:1900],
-                          allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
+            await _broadcast_send(ch, text)
             sent += 1
         except Exception:
             failed += 1
@@ -2067,9 +2209,7 @@ async def _repeat_call_link(message):
         if not (perms.view_channel and perms.send_messages):
             continue
         try:
-            await ch.send(content[:1900],
-                          allowed_mentions=discord.AllowedMentions(
-                              everyone=True, users=False, roles=False))
+            await _broadcast_send(ch, content)
             sent += 1
         except Exception:
             failed += 1
@@ -2248,6 +2388,124 @@ async def _server_exec(t, d, reqid=""):
         _dash_log(False, cmd, g, f"{type(e).__name__}: {e}")
 
 
+
+def _tone_rows():
+    rows=[{"key":k,"name":v[0],"builtin":True} for k,v in BUILTIN_TONES.items()]
+    rows += [{"key":k,"name":v[0],"builtin":False,
+              "owner":_custom_tone_owners.get(k)==0}
+             for k,v in _custom_tones.items()]
+    return rows
+
+
+async def _owner_tone_exec(t, d, reqid=""):
+    """Owner dashboard tone: global custom tone, har server/channel/DM mein
+    !tone list mein direct available. Built-in overwrite/delete nahi."""
+    try:
+        if t == "owner_tone_add":
+            if " | " not in d:
+                raise ValueError("Write a tone name and prompt first.")
+            name, prompt = [x.strip() for x in d.split(" | ", 1)]
+            key = _tone_key(name)
+            if not re.fullmatch(r"[^\W_][\w-]{0,31}", name):
+                raise ValueError("Tone name: letters, numbers, _ or - only (max 32).")
+            if key in ("list", "delete", "remove"):
+                raise ValueError("That tone name is reserved. Use a new name.")
+            if key in BUILTIN_TONES:
+                raise ValueError("That is a built-in tone and cannot be overwritten.")
+            if len(prompt) < 10:
+                raise ValueError("Tone prompt is too short (minimum 10 characters).")
+            if len(prompt) > MAX_TONE_PROMPT_CHARS:
+                raise ValueError(f"Tone prompt is too long (maximum {MAX_TONE_PROMPT_CHARS} characters).")
+            if key in _custom_tones and _custom_tone_owners.get(key) != 0:
+                raise ValueError("That tone already belongs to another user. Use a new name.")
+            if key not in _custom_tones and len(_custom_tones) >= MAX_CUSTOM_TONES:
+                raise ValueError("The custom tone limit has been reached.")
+            updated = key in _custom_tones
+            _custom_tones[key] = (name, prompt)
+            _custom_tone_owners[key] = 0  # owner-dashboard tone, user delete nahi kar sakta
+            _tones_save()
+            await _dash_result(reqid, "tones", "", {"tones": _tone_rows(),
+                               "message": f"Tone {'updated' if updated else 'added'}: {name}. It is now available in all servers and channels."})
+            print(f"Dashboard owner tone {'updated' if updated else 'added'}: {key}", flush=True)
+        elif t == "owner_tone_remove":
+            key = _tone_key(d)
+            if key in BUILTIN_TONES:
+                raise ValueError("Built-in tones cannot be removed.")
+            if key not in _custom_tones:
+                raise ValueError("That tone was not found.")
+            if _custom_tone_owners.get(key) != 0:
+                raise ValueError("That tone belongs to another user and cannot be removed here.")
+            name = _custom_tones[key][0]
+            del _custom_tones[key]
+            _custom_tone_owners.pop(key, None)
+            for slot, chosen in list(_tone_choice.items()):
+                if chosen == key:
+                    _tone_choice[slot] = AI_DEFAULT_TONE
+            for gid, chosen in list(_SRV["tone"].items()):
+                if chosen == key:
+                    _SRV["tone"].pop(gid, None)
+            _tones_save(); _srv_save()
+            await _dash_result(reqid, "tones", "", {"tones": _tone_rows(),
+                               "message": f"Tone removed: {name}."})
+            print(f"Dashboard owner tone removed: {key}", flush=True)
+        else:  # owner_tone_list
+            await _dash_result(reqid, "tones", "", {"tones": _tone_rows()})
+    except ValueError as e:
+        await _dash_result(reqid, "tones", "", {"error": str(e), "tones": _tone_rows()}, ok=False)
+        print(f"Dashboard owner tone failed: {e}", flush=True)
+
+
+async def _owner_specific_exec(t, d, reqid=""):
+    """Owner dashboard AI menu: specific reply add/remove/list.
+
+    Add details JSON: {"trigger": "owner, asif",
+                       "replies": ["reply 1", "reply 2"]}
+    """
+    try:
+        if t == "owner_specific_add":
+            try:
+                data = json.loads(d)
+            except ValueError:
+                raise ValueError("Write a trigger and reply first.")
+            trigger = _specific_trigger_key(data.get("trigger", ""))
+            raw = data.get("replies") or []
+            replies = [" ".join(str(x).split())[:500]
+                       for x in raw if str(x).strip()][:5]
+            if not trigger or len(trigger) > 120:
+                raise ValueError("Trigger: write the name/words (maximum 120 characters).")
+            if not replies:
+                raise ValueError("Write at least one reply.")
+            if trigger not in _custom_specific_replies and len(_custom_specific_replies) >= 100:
+                raise ValueError("The specific reply limit has been reached.")
+            updated = trigger in _custom_specific_replies
+            _custom_specific_replies[trigger] = replies
+            _custom_specific_next[trigger] = 0
+            _specific_replies_save()
+            await _dash_result(reqid, "specific", "",
+                               {"specific": _specific_rows(),
+                                "message": f"Specific reply {'updated' if updated else 'added'}: {trigger}"})
+            print(f"Dashboard specific reply {'updated' if updated else 'added'}: {trigger}", flush=True)
+        elif t == "owner_specific_remove":
+            trigger = _specific_trigger_key(d)
+            if trigger not in _custom_specific_replies:
+                raise ValueError("That specific reply was not found.")
+            del _custom_specific_replies[trigger]
+            _custom_specific_next.pop(trigger, None)
+            _specific_replies_save()
+            await _dash_result(reqid, "specific", "",
+                               {"specific": _specific_rows(),
+                                "message": f"Specific reply removed: {trigger}"})
+            print(f"Dashboard specific reply removed: {trigger}", flush=True)
+        else:  # owner_specific_list
+            await _dash_result(reqid, "specific", "",
+                               {"specific": _specific_rows()})
+    except ValueError as e:
+        await _dash_result(reqid, "specific", "",
+                           {"error": str(e), "specific": _specific_rows()},
+                           ok=False)
+        print(f"Dashboard specific reply failed: {e}", flush=True)
+
+
 async def _dashboard_exec(req):
     t = str(req.get("type", "")); d = str(req.get("details", "")).strip()
     reqid = str(req.get("req", "") or "")
@@ -2255,6 +2513,10 @@ async def _dashboard_exec(req):
         reqid = ""
     if t.startswith("owner_server_"):
         await _server_exec(t, d, reqid); return
+    if t in ("owner_tone_add", "owner_tone_remove", "owner_tone_list"):
+        await _owner_tone_exec(t, d, reqid); return
+    if t in ("owner_specific_add", "owner_specific_remove", "owner_specific_list"):
+        await _owner_specific_exec(t, d, reqid); return
     if t in ("owner_annchannels_add","owner_annchannels_remove","owner_annchannels_list") and " | " in d:
         gid, cid = [x.strip() for x in d.split(" | ",1)]
         if gid.isdigit():
@@ -5769,11 +6031,61 @@ def _music_embed(ctx, title: str, description: str, color=None) -> discord.Embed
     return embed
 
 
+_CARD_METADATA_TIMEOUT = 4.0  # card ki tasveer/link ke liye zyada wait nahi
+
+
+def _voice_mention_for_ctx(ctx) -> str:
+    """Bot jis voice channel mein hai us ka mention (green Join Voice
+    wala channel), warna command dene wale ka voice channel."""
+    vc = getattr(ctx, "voice_client", None)
+    channel = getattr(vc, "channel", None) if vc is not None else None
+    if channel is None:
+        voice = getattr(getattr(ctx, "author", None), "voice", None)
+        channel = getattr(voice, "channel", None)
+    return _channel_mention(channel) if channel is not None else ""
+
+
+async def _send_music_text_fallback(ctx, title: str, description: str, exc):
+    """Embed/card fail ho (Embed Links permission na ho, 429, waghera)
+    to plain-text message bhej do — song baj raha ho aur card bilkul
+    na aaye, ye nahi hona chahiye (Umair, 2026-12-24). Plain bhi fail
+    ho to console + Recent Errors mein wajah record karo, raise nahi
+    karo taake play command error mein na jaye."""
+    guild = getattr(ctx, "guild", None)
+    channel = getattr(ctx, "channel", None)
+    print(f"Music card/embed failed guild={getattr(guild, 'id', 0)} "
+          f"channel={getattr(channel, 'id', 0)} "
+          f"({getattr(channel, 'name', '')}) "
+          f"user={getattr(getattr(ctx, 'author', None), 'id', 0)}: "
+          f"{type(exc).__name__}: {exc}", flush=True)
+    _record_recent_error(
+        f"Music card failed: {type(exc).__name__}: {exc}",
+        getattr(guild, "name", ""), getattr(channel, "name", ""),
+        str(getattr(ctx, "author", "") or ""), "play")
+    try:
+        return await ctx.send(
+            f"\U0001f3b5 **{title}**\n{description}"[:1900],
+            allowed_mentions=discord.AllowedMentions.none())
+    except Exception as exc2:  # noqa: BLE001
+        print(f"Music plain-text fallback also failed "
+              f"guild={getattr(guild, 'id', 0)} "
+              f"channel={getattr(channel, 'id', 0)}: "
+              f"{type(exc2).__name__}: {exc2}", flush=True)
+        _record_recent_error(
+            f"Music message failed: {type(exc2).__name__}: {exc2}",
+            getattr(guild, "name", ""), getattr(channel, "name", ""),
+            str(getattr(ctx, "author", "") or ""), "play")
+        return None
+
+
 async def _send_music_embed(ctx, title: str, description: str, color=None):
-    return await ctx.send(
-        embed=_music_embed(ctx, title, description, color=color),
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+    try:
+        return await ctx.send(
+            embed=_music_embed(ctx, title, description, color=color),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return await _send_music_text_fallback(ctx, title, description, exc)
 
 async def _send_now_playing_card(ctx, track):
     """YouTube-style Now Playing card: blue clickable title + thumbnail.
@@ -5790,17 +6102,21 @@ async def _send_now_playing_card(ctx, track):
         video_id = track.get("_card_video_id")
         if not video_id:
             try:
-                meta = await asyncio.to_thread(_youtube_api_metadata, title)
+                meta = await asyncio.wait_for(
+                    asyncio.to_thread(_youtube_api_metadata, title),
+                    timeout=_CARD_METADATA_TIMEOUT)
                 if meta and meta.get("target"):
                     video_id = _youtube_video_id(meta["target"])
                     if video_id:
                         track["_card_video_id"] = video_id
             except Exception:
                 video_id = None
+    _voice_mention = _voice_mention_for_ctx(ctx)
+    _where = f" in {_voice_mention}" if _voice_mention else ""
     try:
         embed = discord.Embed(
             title=f"\U0001f3b5 {title}"[:256],
-            description=(f"Now playing. Use `{PREFIX}pause` to pause "
+            description=(f"Now playing{_where}. Use `{PREFIX}pause` to pause "
                          f"or `{PREFIX}skip` to skip."),
             color=discord.Color.from_rgb(62, 166, 255),
             url=(f"https://www.youtube.com/watch?v={video_id}"
@@ -5820,16 +6136,21 @@ async def _send_now_playing_card(ctx, track):
                 embed.set_author(name=name, icon_url=icon_url)
             else:
                 embed.set_author(name=name)
-        return await ctx.send(
+        sent = await ctx.send(
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none())
+        print(f"Now Playing card sent guild="
+              f"{getattr(getattr(ctx, 'guild', None), 'id', 0)} "
+              f"channel={getattr(getattr(ctx, 'channel', None), 'id', 0)} "
+              f"title={title!r}", flush=True)
+        return sent
     except Exception as exc:  # noqa: BLE001
-        print(f"now playing card failed: {type(exc).__name__}: {exc}",
-              flush=True)
-        return await _send_music_embed(
+        return await _send_music_text_fallback(
             ctx, "Now Playing",
-            f"Now playing **{discord.utils.escape_markdown(title)}**. "
-            f"Use `{PREFIX}pause` to pause or `{PREFIX}skip` to skip.")
+            f"Now playing **{discord.utils.escape_markdown(title)}**"
+            f"{_where}. "
+            f"Use `{PREFIX}pause` to pause or `{PREFIX}skip` to skip.",
+            exc)
 
 
 
@@ -5841,7 +6162,9 @@ async def _send_queue_card(ctx, track, position):
     video_id = _youtube_video_id(webpage) if webpage else track.get("_card_video_id")
     if not video_id:
         try:
-            meta = await asyncio.to_thread(_youtube_api_metadata, title)
+            meta = await asyncio.wait_for(
+                asyncio.to_thread(_youtube_api_metadata, title),
+                timeout=_CARD_METADATA_TIMEOUT)
             if meta and meta.get("target"):
                 video_id = _youtube_video_id(meta["target"])
                 if video_id:
@@ -5874,11 +6197,12 @@ async def _send_queue_card(ctx, track, position):
         return await ctx.send(
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none())
-    except Exception:
-        return await _send_music_embed(
+    except Exception as exc:  # noqa: BLE001
+        return await _send_music_text_fallback(
             ctx, "Added to Queue",
             f"Added **{discord.utils.escape_markdown(title)}** to the queue "
-            f"at position {position}. Use `{PREFIX}queue` to see the queue.")
+            f"at position {position}. Use `{PREFIX}queue` to see the queue.",
+            exc)
 
 
 async def _music_voice_guard(ctx) -> bool:
