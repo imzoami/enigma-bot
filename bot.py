@@ -2427,13 +2427,21 @@ async def _server_exec(t, d, reqid=""):
     g = bot.get_guild(int(gid)) if gid.isdigit() else None
     cmd = t[len("owner_server_"):]
     if not g:
-        _dash_log(False, cmd, None, "server not found"); return
+        _dash_log(False, cmd, None, "server not found")
+        # Result lazmi bhejo: warna dashboard list/search "Bot is taking
+        # long" par 35s timeout khata hai, asal wajah kabhi nahi dikhti.
+        await _dash_result(reqid, "error", gid,
+                           {"error": "Server not found. The bot is not in "
+                                     "this server."}, ok=False)
+        return
     arg = lambda i: parts[i] if len(parts) > i else ""
     rest = " | ".join(parts[1:])
+    result_sent = False
     try:
         if cmd == "membersearch":
             rows = await _search_members(g, rest)
             await _dash_result(reqid, "membersearch", gid, rows)
+            result_sent = True
         elif cmd in ("spamword_add", "spamword_remove", "spamword_list"):
             data = _load_spam_words()
             words = data.setdefault(gid, [])
@@ -2443,9 +2451,11 @@ async def _server_exec(t, d, reqid=""):
             elif cmd == "spamword_remove" and word in words:
                 words.remove(word); _save_spam_words(data)
             await _dash_result(reqid, "spamwords", gid, list(words))
+            result_sent = True
         elif cmd == "blockedlist":
             await _dash_result(reqid, "blockedlist", gid,
                                await _blocked_rows(g))
+            result_sent = True
         elif cmd == "sayall":
             if not rest:
                 raise ValueError("Announcement message is empty")
@@ -2453,6 +2463,7 @@ async def _server_exec(t, d, reqid=""):
             await _dash_result(reqid, "announce", gid,
                                {"sent": sent, "failed": failed,
                                 "server": g.name})
+            result_sent = True
             if not sent:
                 raise ValueError("No text channel could be sent to")
         elif cmd in ("startbot", "stopbot"):
@@ -2479,9 +2490,11 @@ async def _server_exec(t, d, reqid=""):
             await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
         elif cmd in ("tone_add", "tone_remove", "tone_restore", "tone_list"):
             await _server_tone_exec(g, cmd, rest, reqid)
+            result_sent = True
         elif cmd in ("specific_add", "specific_remove",
                      "specific_restore", "specific_list"):
             await _server_specific_exec(g, cmd, rest, reqid)
+            result_sent = True
         elif cmd == "tone":
             key = _tone_key(rest)
             if key in ("", "reset", "default"):
@@ -2534,13 +2547,22 @@ async def _server_exec(t, d, reqid=""):
                     if not extra: raise ValueError("DM message khali hai")
                     await m.send(extra[:1900])
         else:
-            return
+            raise ValueError("This dashboard command is not supported by "
+                             "the bot yet. Update/redeploy the bot, then "
+                             "try again.")
         _dash_log(True, cmd, g)
         print(f"Dashboard server: {cmd} done ({g.name})", flush=True)
     except discord.Forbidden:
         _dash_log(False, cmd, g, "Bot ke paas permission/role kam hai")
+        if reqid and not result_sent:
+            await _dash_result(reqid, "error", gid,
+                               {"error": "Bot ke paas permission/role kam hai"},
+                               ok=False)
     except Exception as e:
         _dash_log(False, cmd, g, f"{type(e).__name__}: {e}")
+        if reqid and not result_sent:
+            await _dash_result(reqid, "error", gid,
+                               {"error": str(e)[:200]}, ok=False)
 
 
 
@@ -3124,7 +3146,13 @@ async def _dashboard_exec_task(req):
               f"{type(e).__name__}: {str(e)[:120]}", flush=True)
         reqid = str(req.get("req", "") or "")
         if reqid:
-            await _dash_result(reqid, "error", "",
+            # Server command ka error usi server ke naam par: khali server
+            # wala result Worker OA dashboard ko deta hi nahi (403), phir
+            # list "taking long" par atak jati thi.
+            _d = str(req.get("details", "")).split(" | ", 1)[0].strip()
+            _gid = _d if (str(req.get("type", "")).startswith("owner_server_")
+                          and _d.isdigit()) else ""
+            await _dash_result(reqid, "error", _gid,
                                {"error": str(e)[:200]}, ok=False)
 
 

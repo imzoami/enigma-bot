@@ -175,7 +175,8 @@ export default { async fetch(req, env) {
       return json({ ok: false, error: "bad request id" }, 400);
     const v = await fbGet(env, "dashboard_results/" + req);
     if (!v || typeof v !== "object") return json({ ok: true, ready: false });
-    if (server && who !== "master" && String(v.server || "") !== server)
+    if (server && who !== "master" && String(v.server || "") !== server
+        && !(v.kind === "error" && !v.server))
       return json({ ok: false, error: "not allowed" }, 403);
     if (Date.now() / 1000 - Number(v.ts || 0) > 600)
       return json({ ok: true, ready: false });
