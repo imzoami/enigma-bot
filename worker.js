@@ -103,10 +103,94 @@ const noteFail = ip => { const f = fails.get(ip); if (f && Date.now() - f.t < 60
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "GET,POST,OPTIONS" };
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
 
+
+/* ---------- Support live chat + tickets (public/OA visitor, owner inbox reply) ----------
+   Visitor token is random; only its HMAC hash is stored. Bot-add requests are
+   flagged needsPermission and stay waiting-approval until the owner decides. */
+const SUPPORT_CATS = ["General question","Add bot to my server","Bot not working","Music issue","AI chat issue","Moderation issue","Other"];
+const supHits = new Map();
+function supLimited(ip) { const h = supHits.get(ip); return !!h && h.n >= 30 && Date.now() - h.t < 60000; }
+function supHit(ip) { const h = supHits.get(ip); if (h && Date.now() - h.t < 60000) h.n++; else supHits.set(ip, { n: 1, t: Date.now() }); }
+const clean = (v, max) => String(v || "").trim().slice(0, max);
+const supMsgs = c => Object.values((c && c.messages) || {}).filter(m => m && m.text)
+  .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+const supView = c => ({ ok: true, id: c.id, kind: c.kind, category: c.category, status: c.status,
+  needsPermission: !!c.needsPermission, messages: supMsgs(c) });
+async function supNotify(c, firstText) {
+  // Relay to support so a human/agent can deal with it; add-bot asks for permission.
+  const lines = ["[Support " + (c.kind === "ticket" ? "Ticket" : "Live Chat") + "] Source: " + c.source,
+    "Category: " + c.category, "Name: " + c.name];
+  if (c.discord) lines.push("Discord username: " + c.discord);
+  if (c.serverName) lines.push("Server name: " + c.serverName);
+  if (c.serverCode) lines.push("Server code / ID: " + c.serverCode);
+  if (c.needsPermission) lines.push("PERMISSION NEEDED: visitor wants the bot added to this server. Ask the owner for permission before approving or adding.");
+  lines.push("Message: " + firstText, "Chat ID: " + c.id);
+  try {
+    await fetch("https://ntfy.adminforge.de/enigma-dashboard-d1f0aa680d8caa01",
+      { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "suggestion", category: "contact-support",
+          supportCategory: c.category, source: c.source, discord: c.discord, name: c.name,
+          serverName: c.serverName, serverCode: c.serverCode,
+          needsPermission: !!c.needsPermission, chatId: c.id,
+          details: lines.join("\n"), time: new Date().toISOString() }) });
+  } catch (e) {}
+}
+async function supportPublic(req, env, url, body, ip) {
+  if (supLimited(ip)) return json({ ok: false, error: "Too many messages. Please wait a minute." }, 429);
+  supHit(ip);
+  if (url.pathname === "/support/start") {
+    const kind = body.kind === "ticket" ? "ticket" : "chat";
+    const source = ["public-dashboard", "oa-dashboard"].includes(body.source) ? body.source : "public-dashboard";
+    const name = clean(body.name, 80), discord = clean(body.discord, 80);
+    const category = SUPPORT_CATS.includes(body.category) ? body.category : "General question";
+    const serverName = clean(body.serverName, 120), serverCode = clean(body.serverCode, 120);
+    const message = clean(body.message, 2000);
+    if (!name || !message) return json({ ok: false, error: "Please enter your name and message." }, 400);
+    const needsPermission = category === "Add bot to my server";
+    if (needsPermission && (!serverName || !serverCode))
+      return json({ ok: false, error: "Please write your server name and server code / Server ID." }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    const id = "s" + now.toString(36) + hex(crypto.getRandomValues(new Uint8Array(6)));
+    const token = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const mid = "m" + now.toString(36) + hex(crypto.getRandomValues(new Uint8Array(4)));
+    const chat = { id, kind, source, name, discord, category, serverName, serverCode,
+      needsPermission, status: needsPermission ? "waiting-approval" : "open",
+      created: now, updated: now,
+      tokenHash: await hmac("support|" + env.DASH_SECRET, token),
+      messages: { [mid]: { from: "visitor", text: message, ts: now } } };
+    const w = await fb(env, "support_chats/" + id, "PUT", chat);
+    if (!w.ok) return json({ ok: false, error: "Support is unavailable right now. Please try again." }, 502);
+    await supNotify(chat, message);
+    return json({ ...supView(chat), token });
+  }
+  const id = clean(body.id, 40), token = clean(body.token, 80);
+  if (!/^s[a-z0-9]{8,30}$/.test(id) || !token) return json({ ok: false, error: "Chat not found." }, 404);
+  const chat = await fbGet(env, "support_chats/" + id);
+  if (!chat || !same(await hmac("support|" + env.DASH_SECRET, token), chat.tokenHash || ""))
+    return json({ ok: false, error: "Chat not found." }, 404);
+  if (url.pathname === "/support/poll") return json(supView(chat));
+  if (url.pathname === "/support/message") {
+    const text = clean(body.text, 2000);
+    if (!text) return json({ ok: false, error: "Write a message first." }, 400);
+    if (chat.status === "closed") return json({ ok: false, error: "This chat is closed. Start a new live chat." }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    const mid = "m" + now.toString(36) + hex(crypto.getRandomValues(new Uint8Array(4)));
+    const w = await fb(env, "support_chats/" + id + "/messages/" + mid, "PUT",
+      { from: "visitor", text, ts: now });
+    if (!w.ok) return json({ ok: false, error: "Message could not be sent." }, 502);
+    await fb(env, "support_chats/" + id + "/updated", "PUT", now);
+    chat.messages = { ...(chat.messages || {}), [mid]: { from: "visitor", text, ts: now } };
+    return json(supView(chat));
+  }
+  return json({ ok: false }, 404);
+}
+
 export default { async fetch(req, env) {
   if (req.method === "OPTIONS") return new Response(null, { headers: cors });
   const url = new URL(req.url), ip = req.headers.get("CF-Connecting-IP") || "?";
   let body = {}; if (req.method === "POST") { try { body = await req.json(); } catch (e) {} }
+  if (["/support/start","/support/poll","/support/message"].includes(url.pathname))
+    return supportPublic(req, env, url, body, ip);
   const cred = String(body.pin || url.searchParams.get("pin") || "");
   const server = String(body.server || url.searchParams.get("server") || "");
   if (server && !/^\d{15,25}$/.test(server)) return json({ ok: false, error: "bad server id" }, 400);
@@ -183,6 +267,44 @@ export default { async fetch(req, env) {
     return json({ ok: true, ready: true, result: v });
   }
 
+
+  if (url.pathname.startsWith("/support/")) { // owner inbox only
+    if (server || who !== "master") return json({ ok: false, error: "not allowed" }, 403);
+    if (url.pathname === "/support/inbox") {
+      const v = await fbGet(env, "support_chats");
+      let items = (v && typeof v === "object") ? Object.values(v) : [];
+      items = items.filter(c => c && c.id).sort((a, b) => Number(b.updated || 0) - Number(a.updated || 0))
+        .slice(0, 50).map(c => ({ id: c.id, kind: c.kind, source: c.source, name: c.name,
+          discord: c.discord, category: c.category, serverName: c.serverName, serverCode: c.serverCode,
+          needsPermission: !!c.needsPermission, status: c.status, created: c.created,
+          updated: c.updated, messages: supMsgs(c) }));
+      return json({ ok: true, items });
+    }
+    const id = clean(body.id, 40);
+    if (!/^s[a-z0-9]{8,30}$/.test(id)) return json({ ok: false, error: "Chat not found." }, 404);
+    const chat = await fbGet(env, "support_chats/" + id);
+    if (!chat) return json({ ok: false, error: "Chat not found." }, 404);
+    const now = Math.floor(Date.now() / 1000);
+    if (url.pathname === "/support/reply") {
+      const text = clean(body.text, 2000);
+      if (!text) return json({ ok: false, error: "Write the reply first." }, 400);
+      const mid = "m" + now.toString(36) + hex(crypto.getRandomValues(new Uint8Array(4)));
+      const w = await fb(env, "support_chats/" + id + "/messages/" + mid, "PUT",
+        { from: "support", text, ts: now });
+      if (!w.ok) return json({ ok: false, error: "Reply could not be sent." }, 502);
+      await fb(env, "support_chats/" + id + "/updated", "PUT", now);
+      return json({ ok: true });
+    }
+    if (url.pathname === "/support/status") {
+      const status = ["open","waiting-approval","approved","closed"].includes(body.status) ? body.status : "";
+      if (!status) return json({ ok: false, error: "Bad status." }, 400);
+      const w = await fb(env, "support_chats/" + id + "/status", "PUT", status);
+      if (!w.ok) return json({ ok: false, error: "Status could not be saved." }, 502);
+      await fb(env, "support_chats/" + id + "/updated", "PUT", now);
+      return json({ ok: true, status });
+    }
+    return json({ ok: false }, 404);
+  }
   if (url.pathname === "/dm") { // DM inbox is for the bot owner only (Firebase)
     if (server) return json({ ok: false, error: "not allowed" }, 403);
     const v = await fbGet(env, "dm_inbox");
