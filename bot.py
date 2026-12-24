@@ -375,8 +375,12 @@ Kabhi halka sa taana, kabhi choti si teasing — bas Phuppo wali feel aani chahi
 TONES_FILE = os.environ.get("AI_TONES_FILE", os.path.join(BASE_DIR, "ai_tones.json"))
 _custom_tones: dict[str, tuple[str, str]] = {}      # key -> (display name, prompt)
 _custom_tone_owners: dict[str, int] = {}            # key -> creator user id
+_deleted_builtin_tones: set[str] = set()            # owner dashboard se delete kiye built-in
+_server_tones: dict[str, dict[str, tuple[str, str]]] = {}  # gid -> {key: (name, prompt)} sirf us server ke liye
+_server_deleted_tones: dict[str, set[str]] = {}     # gid -> us server mein delete/hide ki gayi global tones
 _tone_choice: dict[str, str] = {}                   # "guild:channel:user" -> tone key
 MAX_CUSTOM_TONES = 200
+MAX_SERVER_TONES = 50
 MAX_CUSTOM_TONES_PER_USER = 10
 MAX_TONE_PROMPT_CHARS = 2000
 
@@ -386,7 +390,8 @@ def _tone_key(name: str) -> str:
 
 
 def _tones_load():
-    global _custom_tones, _custom_tone_owners, _tone_choice
+    global _custom_tones, _custom_tone_owners, _tone_choice, _deleted_builtin_tones
+    global _server_tones, _server_deleted_tones
     try:
         with open(TONES_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -416,23 +421,83 @@ def _tones_load():
             if str(k) in _custom_tones and str(v).isdigit()
         }
         _tone_choice = {str(k): v for k, v in choice.items() if isinstance(v, str)}
+        deleted = data.get("deleted_builtin")
+        _deleted_builtin_tones = {
+            str(k) for k in deleted if str(k) in BUILTIN_TONES
+        } if isinstance(deleted, list) else set()
+        srv_custom = data.get("server_custom")
+        _server_tones = {}
+        if isinstance(srv_custom, dict):
+            for gid, rows in srv_custom.items():
+                if not str(gid).isdigit() or not isinstance(rows, dict):
+                    continue
+                clean = {
+                    str(k): (str(v[0]), str(v[1]))
+                    for k, v in rows.items()
+                    if isinstance(v, (list, tuple)) and len(v) == 2
+                    and isinstance(v[0], str) and isinstance(v[1], str)
+                    and 0 < len(v[0]) <= 32 and 0 < len(v[1]) <= MAX_TONE_PROMPT_CHARS
+                    and re.fullmatch(r"[^\W_][\w-]{0,31}", str(k))
+                    and str(k) not in BUILTIN_TONES and str(k) not in _custom_tones
+                    and str(k) not in ("list", "delete", "remove")
+                }
+                if clean:
+                    _server_tones[str(gid)] = dict(list(clean.items())[:MAX_SERVER_TONES])
+        srv_deleted = data.get("server_deleted")
+        _server_deleted_tones = {}
+        if isinstance(srv_deleted, dict):
+            for gid, keys in srv_deleted.items():
+                if str(gid).isdigit() and isinstance(keys, list):
+                    clean = {str(k) for k in keys
+                             if str(k) in BUILTIN_TONES or str(k) in _custom_tones}
+                    if clean:
+                        _server_deleted_tones[str(gid)] = clean
+        # Kam az kam ek tone hamesha available rahe.
+        if not [k for k in BUILTIN_TONES if k not in _deleted_builtin_tones] and not _custom_tones:
+            _deleted_builtin_tones.discard(AI_DEFAULT_TONE if AI_DEFAULT_TONE in BUILTIN_TONES else next(iter(BUILTIN_TONES)))
     except (OSError, ValueError, TypeError):
         _custom_tones, _custom_tone_owners, _tone_choice = {}, {}, {}
+        _deleted_builtin_tones = set()
+        _server_tones, _server_deleted_tones = {}, {}
 
 
 def _tones_save():
     _save_json_background(TONES_FILE, {"custom": _custom_tones,
                                        "owners": _custom_tone_owners,
-                                       "choice": _tone_choice})
+                                       "choice": _tone_choice,
+                                       "deleted_builtin": sorted(_deleted_builtin_tones),
+                                       "server_custom": _server_tones,
+                                       "server_deleted": {g: sorted(v) for g, v in
+                                                          _server_deleted_tones.items()}})
 
 
 _tones_load()
 
 
-def all_tones() -> dict:
-    merged = dict(BUILTIN_TONES)
+def all_tones(guild_id=None) -> dict:
+    """Global tones; guild_id diya ho to sirf us server ki tones:
+    server dashboard se add ki gayi tones sirf wahi milti hain, aur
+    wahan delete ki gayi global tone sirf wahi hide hoti hai."""
+    merged = {k: v for k, v in BUILTIN_TONES.items()
+              if k not in _deleted_builtin_tones}
     merged.update(_custom_tones)
+    gid = str(guild_id or "")
+    if gid:
+        scoped = dict(merged)
+        for key in _server_deleted_tones.get(gid, ()):
+            scoped.pop(key, None)
+        scoped.update(_server_tones.get(gid, {}))
+        # Safety: server mein kam az kam ek tone hamesha rahe.
+        if scoped:
+            return scoped
     return merged
+
+
+def _fallback_tone_key(guild_id=None) -> str:
+    tones = all_tones(guild_id)
+    if AI_DEFAULT_TONE in tones:
+        return AI_DEFAULT_TONE
+    return next(iter(tones), AI_DEFAULT_TONE)
 
 
 def _tone_slot(message) -> str:
@@ -443,7 +508,7 @@ def _tone_slot(message) -> str:
 def current_tone_key(message) -> str:
     _gid = str(message.guild.id) if message.guild else ""
     key = _tone_choice.get(_tone_slot(message)) or _SRV["tone"].get(_gid) or AI_DEFAULT_TONE
-    return key if key in all_tones() else "flirty"
+    return key if key in all_tones(_gid) else _fallback_tone_key(_gid)
 
 
 def _guild_me(message):
@@ -482,7 +547,8 @@ def bot_display_name(message) -> str:
 
 
 def tone_system_prompt(message) -> str:
-    _name, prompt = all_tones()[current_tone_key(message)]
+    _gid = str(message.guild.id) if message.guild else ""
+    _name, prompt = all_tones(_gid)[current_tone_key(message)]
     prompt = prompt.replace("{botName}", bot_display_name(message))
     prompt = prompt.replace("{male}", " (MALE) ").replace("{female}", " (FEMALE) ")
     return prompt + ("\nKeep replies short: 1-3 lines, no long or boring messages, "
@@ -1219,6 +1285,11 @@ SPECIFIC_AI_FILE = os.environ.get(
     os.path.join(BASE_DIR, "specific_ai_replies.json"))
 _custom_specific_replies: dict[str, list[str]] = {}
 _custom_specific_next: dict[str, int] = {}
+_deleted_builtin_specific: set[str] = set()  # "owner" / "win_lose"
+_server_specific_replies: dict[str, dict[str, list[str]]] = {}  # gid -> trigger -> replies (sirf us server)
+_server_specific_next: dict[str, int] = {}
+_server_deleted_specific: dict[str, set[str]] = {}  # gid -> us server mein delete kiye global replies
+MAX_SERVER_SPECIFIC = 50
 
 
 def _specific_trigger_key(trigger: str) -> str:
@@ -1226,7 +1297,8 @@ def _specific_trigger_key(trigger: str) -> str:
 
 
 def _specific_replies_load():
-    global _custom_specific_replies
+    global _custom_specific_replies, _deleted_builtin_specific
+    global _server_specific_replies, _server_deleted_specific
     try:
         with open(SPECIFIC_AI_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -1239,13 +1311,48 @@ def _specific_replies_load():
             if _specific_trigger_key(k) and isinstance(v, list)
             and any(str(x).strip() for x in v)
         }
+        deleted = data.get("deleted_builtin") if isinstance(data, dict) else None
+        _deleted_builtin_specific = {
+            str(k) for k in deleted if str(k) in _SPECIFIC_AI_REPLIES
+        } if isinstance(deleted, list) else set()
+        srv_custom = data.get("server_custom") if isinstance(data, dict) else None
+        _server_specific_replies = {}
+        if isinstance(srv_custom, dict):
+            for gid, rows in srv_custom.items():
+                if not str(gid).isdigit() or not isinstance(rows, dict):
+                    continue
+                clean = {
+                    _specific_trigger_key(k): [str(x)[:500] for x in v if str(x).strip()][:5]
+                    for k, v in rows.items()
+                    if _specific_trigger_key(k) and isinstance(v, list)
+                    and any(str(x).strip() for x in v)
+                }
+                if clean:
+                    _server_specific_replies[str(gid)] = dict(
+                        list(clean.items())[:MAX_SERVER_SPECIFIC])
+        srv_deleted = data.get("server_deleted") if isinstance(data, dict) else None
+        _server_deleted_specific = {}
+        if isinstance(srv_deleted, dict):
+            for gid, keys in srv_deleted.items():
+                if str(gid).isdigit() and isinstance(keys, list):
+                    clean = {str(k) for k in keys
+                             if str(k) in _SPECIFIC_AI_REPLIES
+                             or str(k) in _custom_specific_replies}
+                    if clean:
+                        _server_deleted_specific[str(gid)] = clean
     except (OSError, ValueError, TypeError):
         _custom_specific_replies = {}
+        _deleted_builtin_specific = set()
+        _server_specific_replies, _server_deleted_specific = {}, {}
 
 
 def _specific_replies_save():
     _save_json_background(SPECIFIC_AI_FILE,
-                          {"custom": _custom_specific_replies})
+                          {"custom": _custom_specific_replies,
+                           "deleted_builtin": sorted(_deleted_builtin_specific),
+                           "server_custom": _server_specific_replies,
+                           "server_deleted": {g: sorted(v) for g, v in
+                                              _server_deleted_specific.items()}})
 
 
 _specific_replies_load()
@@ -1258,26 +1365,48 @@ _WIN_LOSE_REQUEST_RES = (
 )
 
 
-def _specific_ai_reply(text: str):
+def _specific_match(t: str, trigger: str) -> bool:
+    # Har trigger comma se alag naam/words ho sakte hain:
+    # "owner, asif" matlab in mein se koi bhi aaye to reply.
+    return any(re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", t)
+               for part in [x.strip() for x in trigger.split(",") if x.strip()])
+
+
+def _specific_ai_reply(text: str, guild_id=None):
     """Saved reply ya None.
 
-    Pehle owner dashboard wale custom triggers (sab se lamba trigger
-    pehle, taake zyada specific wala jeete), phir built-in win/lose,
-    phir owner/Asif. Replies bari bari aati hain.
+    Order: is server ke apne triggers, phir global custom (jo is server
+    mein delete na hon), phir built-in win/lose, phir owner/Asif.
+    Server dashboard se add/delete sirf usi server par asar karta hai;
+    DM aur baaki servers par global replies chalte hain.
+    Replies bari bari aati hain.
     """
     t = " ".join(str(text or "").lower().split())
+    gid = str(guild_id or "")
+    server_replies = _server_specific_replies.get(gid, {}) if gid else {}
+    for trigger in sorted(server_replies, key=len, reverse=True):
+        if _specific_match(t, trigger):
+            replies = server_replies[trigger]
+            slot = f"{gid}:{trigger}"
+            idx = _server_specific_next.get(slot, 0) % len(replies)
+            _server_specific_next[slot] = idx + 1
+            return replies[idx]
+    server_deleted = _server_deleted_specific.get(gid, set()) if gid else set()
     for trigger in sorted(_custom_specific_replies, key=len, reverse=True):
-        # Har trigger comma se alag naam/words ho sakte hain:
-        # "owner, asif" matlab in mein se koi bhi aaye to reply.
-        for part in [x.strip() for x in trigger.split(",") if x.strip()]:
-            if re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", t):
-                replies = _custom_specific_replies[trigger]
-                idx = _custom_specific_next.get(trigger, 0) % len(replies)
-                _custom_specific_next[trigger] = idx + 1
-                return replies[idx]
-    if any(rx.search(t) for rx in _WIN_LOSE_REQUEST_RES):
+        if trigger in server_deleted:
+            continue
+        if _specific_match(t, trigger):
+            replies = _custom_specific_replies[trigger]
+            idx = _custom_specific_next.get(trigger, 0) % len(replies)
+            _custom_specific_next[trigger] = idx + 1
+            return replies[idx]
+    if ("win_lose" not in _deleted_builtin_specific
+            and "win_lose" not in server_deleted
+            and any(rx.search(t) for rx in _WIN_LOSE_REQUEST_RES)):
         category = "win_lose"
-    elif _OWNER_NAME_RE.search(t):
+    elif ("owner" not in _deleted_builtin_specific
+            and "owner" not in server_deleted
+            and _OWNER_NAME_RE.search(t)):
         category = "owner"
     else:
         return None
@@ -1287,17 +1416,37 @@ def _specific_ai_reply(text: str):
     return replies[idx]
 
 
-def _specific_rows():
-    rows = [
-        {"trigger": "owner, asif", "replies": list(_SPECIFIC_AI_REPLIES["owner"]),
-         "builtin": True},
-        {"trigger": "win / lose maangna",
-         "replies": list(_SPECIFIC_AI_REPLIES["win_lose"]), "builtin": True},
-    ]
-    rows += [{"trigger": k, "replies": list(v), "builtin": False}
+def _specific_rows(guild_id=None):
+    gid = str(guild_id or "")
+    if not gid:
+        rows = [
+            {"id": "owner", "trigger": "owner, asif",
+             "replies": list(_SPECIFIC_AI_REPLIES["owner"]), "builtin": True,
+             "deleted": "owner" in _deleted_builtin_specific},
+            {"id": "win_lose", "trigger": "win / lose maangna",
+             "replies": list(_SPECIFIC_AI_REPLIES["win_lose"]), "builtin": True,
+             "deleted": "win_lose" in _deleted_builtin_specific},
+        ]
+        rows += [{"id": k, "trigger": k, "replies": list(v), "builtin": False}
+                 for k, v in sorted(_custom_specific_replies.items())]
+        return rows
+    server_deleted = _server_deleted_specific.get(gid, set())
+    rows = []
+    for bid, trigger in (("owner", "owner, asif"),
+                         ("win_lose", "win / lose maangna")):
+        if bid in _deleted_builtin_specific:
+            continue  # bot owner ne global delete kiya hai, yahan restore nahi hoga
+        rows.append({"id": bid, "trigger": trigger,
+                     "replies": list(_SPECIFIC_AI_REPLIES[bid]),
+                     "builtin": True, "server": False,
+                     "deleted": bid in server_deleted})
+    rows += [{"id": k, "trigger": k, "replies": list(v), "builtin": False,
+              "server": False, "deleted": k in server_deleted}
              for k, v in sorted(_custom_specific_replies.items())]
+    rows += [{"id": k, "trigger": k, "replies": list(v), "builtin": False,
+              "server": True, "deleted": False}
+             for k, v in sorted(_server_specific_replies.get(gid, {}).items())]
     return rows
-
 
 async def ai_reply(message: discord.Message, user_text: str):
     uid = message.author.id
@@ -1316,7 +1465,8 @@ async def ai_reply(message: discord.Message, user_text: str):
         return
     _ai_last[scope] = now
     is_dm = message.guild is None
-    specific = _specific_ai_reply(user_text)
+    specific = _specific_ai_reply(
+        user_text, message.guild.id if message.guild else None)
     if specific:
         # Saved reply: OpenAI call nahi hogi, jawab bilkul wahi hoga.
         _ai_add(scope, uid, user_text[:4000], specific, is_dm,
@@ -1865,6 +2015,8 @@ async def _status_heartbeat():
                     "text_ch": len(g.text_channels), "voice_ch": len(g.voice_channels),
                     "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"],
                     "tone": _SRV["tone"].get(str(g.id), ""),
+                    "tones": [[k, str(v[0])[:32]] for k, v in
+                              list(all_tones(g.id).items())[:60]],
                 })
             payload = {
                 "type": "bot_status",
@@ -2039,23 +2191,21 @@ async def _dash_result(reqid, kind, gid, data, ok=True):
 
 
 async def _saved_ann_channels(gid):
+    # Shared session: har call par naya TCP+TLS handshake nahi hota,
+    # isliye Show Saved / announcement list fast load hoti hai.
     try:
-        import aiohttp
-        url=f"{FIREBASE_DATABASE_URL}/saved_ann_channels/{gid}.json"
-        if FIREBASE_ID_TOKEN: url+="?auth="+urllib.parse.quote(FIREBASE_ID_TOKEN)
-        async with aiohttp.ClientSession() as ses:
-            async with ses.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
-                v=await r.json() if r.status==200 else None
+        async with _http_session().get(
+                _fb_url(f"saved_ann_channels/{gid}"),
+                timeout=aiohttp.ClientTimeout(total=8)) as r:
+            v=await r.json() if r.status==200 else None
         return [str(x) for x in v] if isinstance(v,list) else []
     except Exception:
         return []
 async def _save_ann_channels(gid, ids):
-    import aiohttp
-    url=f"{FIREBASE_DATABASE_URL}/saved_ann_channels/{gid}.json"
-    if FIREBASE_ID_TOKEN: url+="?auth="+urllib.parse.quote(FIREBASE_ID_TOKEN)
-    async with aiohttp.ClientSession() as ses:
-        async with ses.put(url, json=ids, timeout=aiohttp.ClientTimeout(total=8)) as r:
-            return r.status==200
+    async with _http_session().put(
+            _fb_url(f"saved_ann_channels/{gid}"), json=ids,
+            timeout=aiohttp.ClientTimeout(total=8)) as r:
+        return r.status==200
 # Broadcast (announcement / call-link repeat) pacing, 2026-12-24:
 # 429 ke doran bot 5 channels par foran try karke sab fail kar deta tha
 # (14:03 card, 14:10 repeat). Ab broadcast sends ke darmiyan chhota gap
@@ -2327,11 +2477,16 @@ async def _server_exec(t, d, reqid=""):
             if not ch or not hasattr(ch, "send") or not text:
                 raise ValueError("Channel is not in this server or the message is empty")
             await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
+        elif cmd in ("tone_add", "tone_remove", "tone_restore", "tone_list"):
+            await _server_tone_exec(g, cmd, rest, reqid)
+        elif cmd in ("specific_add", "specific_remove",
+                     "specific_restore", "specific_list"):
+            await _server_specific_exec(g, cmd, rest, reqid)
         elif cmd == "tone":
             key = _tone_key(rest)
             if key in ("", "reset", "default"):
                 _SRV["tone"].pop(gid, None)
-            elif key in all_tones():
+            elif key in all_tones(gid):
                 _SRV["tone"][gid] = key
             else:
                 raise ValueError("That tone does not exist")
@@ -2389,17 +2544,34 @@ async def _server_exec(t, d, reqid=""):
 
 
 
-def _tone_rows():
-    rows=[{"key":k,"name":v[0],"builtin":True} for k,v in BUILTIN_TONES.items()]
-    rows += [{"key":k,"name":v[0],"builtin":False,
-              "owner":_custom_tone_owners.get(k)==0}
-             for k,v in _custom_tones.items()]
+def _tone_rows(guild_id=None):
+    gid = str(guild_id or "")
+    if not gid:
+        rows = [{"key": k, "name": v[0], "builtin": True,
+                 "deleted": k in _deleted_builtin_tones}
+                for k, v in BUILTIN_TONES.items()]
+        rows += [{"key": k, "name": v[0], "builtin": False,
+                  "owner": _custom_tone_owners.get(k) == 0}
+                 for k, v in _custom_tones.items()]
+        return rows
+    server_deleted = _server_deleted_tones.get(gid, set())
+    rows = [{"key": k, "name": v[0], "builtin": True, "server": False,
+             "deleted": k in server_deleted}
+            for k, v in BUILTIN_TONES.items()
+            if k not in _deleted_builtin_tones]
+    rows += [{"key": k, "name": v[0], "builtin": False, "server": False,
+              "owner": _custom_tone_owners.get(k) == 0,
+              "deleted": k in server_deleted}
+             for k, v in _custom_tones.items()]
+    rows += [{"key": k, "name": v[0], "builtin": False, "server": True,
+              "owner": False, "deleted": False}
+             for k, v in _server_tones.get(gid, {}).items()]
     return rows
 
-
 async def _owner_tone_exec(t, d, reqid=""):
-    """Owner dashboard tone: global custom tone, har server/channel/DM mein
-    !tone list mein direct available. Built-in overwrite/delete nahi."""
+    """Owner dashboard tone: global tone, har server/channel/DM mein
+    !tone list mein direct available. Owner har tone delete kar sakta hai;
+    deleted built-in restore bhi ho sakta hai."""
     try:
         if t == "owner_tone_add":
             if " | " not in d:
@@ -2411,6 +2583,8 @@ async def _owner_tone_exec(t, d, reqid=""):
             if key in ("list", "delete", "remove"):
                 raise ValueError("That tone name is reserved. Use a new name.")
             if key in BUILTIN_TONES:
+                if key in _deleted_builtin_tones:
+                    raise ValueError("That built-in tone is deleted. Restore it from the tone list first.")
                 raise ValueError("That is a built-in tone and cannot be overwritten.")
             if len(prompt) < 10:
                 raise ValueError("Tone prompt is too short (minimum 10 characters).")
@@ -2418,6 +2592,8 @@ async def _owner_tone_exec(t, d, reqid=""):
                 raise ValueError(f"Tone prompt is too long (maximum {MAX_TONE_PROMPT_CHARS} characters).")
             if key in _custom_tones and _custom_tone_owners.get(key) != 0:
                 raise ValueError("That tone already belongs to another user. Use a new name.")
+            if any(key in rows for rows in _server_tones.values()):
+                raise ValueError("That tone name is used in a server. Use a new name.")
             if key not in _custom_tones and len(_custom_tones) >= MAX_CUSTOM_TONES:
                 raise ValueError("The custom tone limit has been reached.")
             updated = key in _custom_tones
@@ -2430,24 +2606,43 @@ async def _owner_tone_exec(t, d, reqid=""):
         elif t == "owner_tone_remove":
             key = _tone_key(d)
             if key in BUILTIN_TONES:
-                raise ValueError("Built-in tones cannot be removed.")
-            if key not in _custom_tones:
+                if key in _deleted_builtin_tones:
+                    raise ValueError("That tone is already deleted.")
+                if len(all_tones()) <= 1:
+                    raise ValueError("At least one tone must remain. Add another tone first.")
+                name = BUILTIN_TONES[key][0]
+                _deleted_builtin_tones.add(key)
+            elif key in _custom_tones:
+                if len(all_tones()) <= 1:
+                    raise ValueError("At least one tone must remain. Add another tone first.")
+                name = _custom_tones[key][0]
+                del _custom_tones[key]
+                _custom_tone_owners.pop(key, None)
+            else:
                 raise ValueError("That tone was not found.")
-            if _custom_tone_owners.get(key) != 0:
-                raise ValueError("That tone belongs to another user and cannot be removed here.")
-            name = _custom_tones[key][0]
-            del _custom_tones[key]
-            _custom_tone_owners.pop(key, None)
             for slot, chosen in list(_tone_choice.items()):
                 if chosen == key:
-                    _tone_choice[slot] = AI_DEFAULT_TONE
+                    _tone_choice[slot] = _fallback_tone_key(slot.split(":", 1)[0])
             for gid, chosen in list(_SRV["tone"].items()):
                 if chosen == key:
                     _SRV["tone"].pop(gid, None)
+            for gid in list(_server_deleted_tones):
+                _server_deleted_tones[gid].discard(key)
+                if not _server_deleted_tones[gid]:
+                    _server_deleted_tones.pop(gid, None)
             _tones_save(); _srv_save()
             await _dash_result(reqid, "tones", "", {"tones": _tone_rows(),
-                               "message": f"Tone removed: {name}."})
-            print(f"Dashboard owner tone removed: {key}", flush=True)
+                               "message": f"Tone deleted: {name}."})
+            print(f"Dashboard owner tone deleted: {key}", flush=True)
+        elif t == "owner_tone_restore":
+            key = _tone_key(d)
+            if key not in BUILTIN_TONES or key not in _deleted_builtin_tones:
+                raise ValueError("That deleted built-in tone was not found.")
+            _deleted_builtin_tones.discard(key)
+            _tones_save()
+            await _dash_result(reqid, "tones", "", {"tones": _tone_rows(),
+                               "message": f"Tone restored: {BUILTIN_TONES[key][0]}."})
+            print(f"Dashboard owner tone restored: {key}", flush=True)
         else:  # owner_tone_list
             await _dash_result(reqid, "tones", "", {"tones": _tone_rows()})
     except ValueError as e:
@@ -2475,6 +2670,8 @@ async def _owner_specific_exec(t, d, reqid=""):
                 raise ValueError("Trigger: write the name/words (maximum 120 characters).")
             if not replies:
                 raise ValueError("Write at least one reply.")
+            if any(trigger in rows for rows in _server_specific_replies.values()):
+                raise ValueError("That specific reply is used in a server. Use different words.")
             if trigger not in _custom_specific_replies and len(_custom_specific_replies) >= 100:
                 raise ValueError("The specific reply limit has been reached.")
             updated = trigger in _custom_specific_replies
@@ -2485,17 +2682,47 @@ async def _owner_specific_exec(t, d, reqid=""):
                                {"specific": _specific_rows(),
                                 "message": f"Specific reply {'updated' if updated else 'added'}: {trigger}"})
             print(f"Dashboard specific reply {'updated' if updated else 'added'}: {trigger}", flush=True)
-        elif t == "owner_specific_remove":
+        elif t in ("owner_specific_remove", "owner_specific_restore"):
             trigger = _specific_trigger_key(d)
-            if trigger not in _custom_specific_replies:
+            builtin_id = {"owner": "owner", "owner, asif": "owner",
+                          "win_lose": "win_lose",
+                          "win / lose maangna": "win_lose"}.get(trigger)
+            if builtin_id:
+                label = "owner, asif" if builtin_id == "owner" else "win / lose maangna"
+                if t == "owner_specific_remove":
+                    if builtin_id in _deleted_builtin_specific:
+                        raise ValueError("That specific reply is already deleted.")
+                    _deleted_builtin_specific.add(builtin_id)
+                    message = f"Specific reply deleted: {label}"
+                else:
+                    if builtin_id not in _deleted_builtin_specific:
+                        raise ValueError("That deleted specific reply was not found.")
+                    _deleted_builtin_specific.discard(builtin_id)
+                    message = f"Specific reply restored: {label}"
+                if t == "owner_specific_remove":
+                    for gid in list(_server_deleted_specific):
+                        _server_deleted_specific[gid].discard(builtin_id)
+                        if not _server_deleted_specific[gid]:
+                            _server_deleted_specific.pop(gid, None)
+                _specific_replies_save()
+                await _dash_result(reqid, "specific", "",
+                                   {"specific": _specific_rows(),
+                                    "message": message})
+                print(f"Dashboard specific reply {message}", flush=True)
+            elif t == "owner_specific_remove" and trigger in _custom_specific_replies:
+                del _custom_specific_replies[trigger]
+                _custom_specific_next.pop(trigger, None)
+                for gid in list(_server_deleted_specific):
+                    _server_deleted_specific[gid].discard(trigger)
+                    if not _server_deleted_specific[gid]:
+                        _server_deleted_specific.pop(gid, None)
+                _specific_replies_save()
+                await _dash_result(reqid, "specific", "",
+                                   {"specific": _specific_rows(),
+                                    "message": f"Specific reply deleted: {trigger}"})
+                print(f"Dashboard specific reply deleted: {trigger}", flush=True)
+            else:
                 raise ValueError("That specific reply was not found.")
-            del _custom_specific_replies[trigger]
-            _custom_specific_next.pop(trigger, None)
-            _specific_replies_save()
-            await _dash_result(reqid, "specific", "",
-                               {"specific": _specific_rows(),
-                                "message": f"Specific reply removed: {trigger}"})
-            print(f"Dashboard specific reply removed: {trigger}", flush=True)
         else:  # owner_specific_list
             await _dash_result(reqid, "specific", "",
                                {"specific": _specific_rows()})
@@ -2506,6 +2733,191 @@ async def _owner_specific_exec(t, d, reqid=""):
         print(f"Dashboard specific reply failed: {e}", flush=True)
 
 
+def _dash_payload(rest: str) -> dict:
+    """Dashboard details ka JSON hissa (gid ke baad wala)."""
+    try:
+        data = json.loads(rest)
+    except ValueError:
+        raise ValueError("Write the details first.")
+    if not isinstance(data, dict):
+        raise ValueError("Write the details first.")
+    return data
+
+
+async def _server_tone_exec(g, cmd, rest, reqid=""):
+    """Server-owner dashboard (OA) AI tones: add/delete sirf is server ke liye.
+
+    Add ki gayi tone sirf is server ke channels mein !tone list mein
+    ayegi (DM/baaki servers mein nahi). Built-in/global tone delete
+    karne se wo sirf is server mein hide hogi, Restore se wapas ayegi;
+    baaki servers par koi asar nahi.
+    """
+    gid = str(g.id)
+    try:
+        if cmd == "tone_add":
+            data = _dash_payload(rest)
+            name = str(data.get("name", "")).strip()
+            prompt = str(data.get("prompt", "")).strip()
+            key = _tone_key(name)
+            if not re.fullmatch(r"[^\W_][\w-]{0,31}", name):
+                raise ValueError("Tone name: letters, numbers, _ or - only (max 32).")
+            if key in ("list", "delete", "remove"):
+                raise ValueError("That tone name is reserved. Use a new name.")
+            if key in BUILTIN_TONES or key in _custom_tones:
+                if key in _server_deleted_tones.get(gid, set()):
+                    raise ValueError("That tone is deleted in this server. "
+                                     "Restore it from the tone list first.")
+                raise ValueError("That tone already exists. Use a new name.")
+            if len(prompt) < 10:
+                raise ValueError("Tone prompt is too short (minimum 10 characters).")
+            if len(prompt) > MAX_TONE_PROMPT_CHARS:
+                raise ValueError(f"Tone prompt is too long (maximum {MAX_TONE_PROMPT_CHARS} characters).")
+            server_tones = _server_tones.setdefault(gid, {})
+            if key not in server_tones and len(server_tones) >= MAX_SERVER_TONES:
+                raise ValueError("The tone limit for this server has been reached.")
+            updated = key in server_tones
+            server_tones[key] = (name, prompt)
+            _tones_save()
+            await _dash_result(reqid, "tones", gid, {"tones": _tone_rows(gid),
+                               "message": f"Tone {'updated' if updated else 'added'}: {name}. "
+                                          "It is available only in this server."})
+            print(f"Dashboard server tone {'updated' if updated else 'added'}: {key} guild={gid}", flush=True)
+        elif cmd == "tone_remove":
+            key = _tone_key(str(_dash_payload(rest).get("id", "")))
+            server_tones = _server_tones.get(gid, {})
+            if key in server_tones:
+                if len(all_tones(gid)) <= 1:
+                    raise ValueError("At least one tone must remain in this server. Add another tone first.")
+                name = server_tones[key][0]
+                del server_tones[key]
+                if not server_tones:
+                    _server_tones.pop(gid, None)
+            elif key in all_tones(gid):
+                if len(all_tones(gid)) <= 1:
+                    raise ValueError("At least one tone must remain in this server. Add another tone first.")
+                name = all_tones(gid)[key][0]
+                _server_deleted_tones.setdefault(gid, set()).add(key)
+            elif key in _server_deleted_tones.get(gid, set()):
+                raise ValueError("That tone is already deleted in this server.")
+            else:
+                raise ValueError("That tone was not found in this server.")
+            fallback = _fallback_tone_key(gid)
+            for slot, chosen in list(_tone_choice.items()):
+                if chosen == key and slot.startswith(gid + ":"):
+                    _tone_choice[slot] = fallback
+            if _SRV["tone"].get(gid) == key:
+                _SRV["tone"].pop(gid, None)
+            _tones_save(); _srv_save()
+            await _dash_result(reqid, "tones", gid, {"tones": _tone_rows(gid),
+                               "message": f"Tone deleted from this server: {name}."})
+            print(f"Dashboard server tone deleted: {key} guild={gid}", flush=True)
+        elif cmd == "tone_restore":
+            key = _tone_key(str(_dash_payload(rest).get("id", "")))
+            if key not in _server_deleted_tones.get(gid, set()):
+                raise ValueError("That deleted tone was not found in this server.")
+            if key not in BUILTIN_TONES and key not in _custom_tones:
+                raise ValueError("That tone no longer exists.")
+            if key in _deleted_builtin_tones:
+                raise ValueError("That tone was deleted by the bot owner for all servers.")
+            _server_deleted_tones[gid].discard(key)
+            if not _server_deleted_tones[gid]:
+                _server_deleted_tones.pop(gid, None)
+            _tones_save()
+            name = (BUILTIN_TONES.get(key) or _custom_tones[key])[0]
+            await _dash_result(reqid, "tones", gid, {"tones": _tone_rows(gid),
+                               "message": f"Tone restored in this server: {name}."})
+            print(f"Dashboard server tone restored: {key} guild={gid}", flush=True)
+        else:  # tone_list
+            await _dash_result(reqid, "tones", gid, {"tones": _tone_rows(gid)})
+    except ValueError as e:
+        await _dash_result(reqid, "tones", gid,
+                           {"error": str(e), "tones": _tone_rows(gid)}, ok=False)
+        print(f"Dashboard server tone failed guild={gid}: {e}", flush=True)
+
+
+async def _server_specific_exec(g, cmd, rest, reqid=""):
+    """Server-owner dashboard (OA) specific replies: sirf is server ke liye.
+
+    Add kiya reply sirf is server ki AI chat mein ayega. Built-in/global
+    reply delete karne se wo sirf is server mein band hoga, Restore se
+    wapas ayega; baaki servers/DM par koi asar nahi.
+    """
+    gid = str(g.id)
+    try:
+        if cmd == "specific_add":
+            data = _dash_payload(rest)
+            trigger = _specific_trigger_key(data.get("trigger", ""))
+            raw = data.get("replies") or []
+            replies = [" ".join(str(x).split())[:500]
+                       for x in raw if str(x).strip()][:5]
+            if not trigger or len(trigger) > 120:
+                raise ValueError("Trigger: write the name/words (maximum 120 characters).")
+            if not replies:
+                raise ValueError("Write at least one reply.")
+            if trigger in ("owner", "owner, asif", "win_lose",
+                           "win / lose maangna") or trigger in _custom_specific_replies:
+                if trigger in _server_deleted_specific.get(gid, set()):
+                    raise ValueError("That specific reply is deleted in this server. "
+                                     "Restore it from the list first.")
+                raise ValueError("That specific reply already exists. Use different words.")
+            server_replies = _server_specific_replies.setdefault(gid, {})
+            if trigger not in server_replies and len(server_replies) >= MAX_SERVER_SPECIFIC:
+                raise ValueError("The specific reply limit for this server has been reached.")
+            updated = trigger in server_replies
+            server_replies[trigger] = replies
+            _server_specific_next[f"{gid}:{trigger}"] = 0
+            _specific_replies_save()
+            await _dash_result(reqid, "specific", gid,
+                               {"specific": _specific_rows(gid),
+                                "message": f"Specific reply {'updated' if updated else 'added'}: {trigger} "
+                                           "(only in this server)"})
+            print(f"Dashboard server specific {'updated' if updated else 'added'}: {trigger} guild={gid}", flush=True)
+        elif cmd in ("specific_remove", "specific_restore"):
+            rid = _specific_trigger_key(str(_dash_payload(rest).get("id", "")))
+            server_replies = _server_specific_replies.get(gid, {})
+            server_deleted = _server_deleted_specific.setdefault(gid, set())
+            if cmd == "specific_remove" and rid in server_replies:
+                del server_replies[rid]
+                if not server_replies:
+                    _server_specific_replies.pop(gid, None)
+                _server_specific_next.pop(f"{gid}:{rid}", None)
+                message = f"Specific reply deleted from this server: {rid}"
+            elif rid in _SPECIFIC_AI_REPLIES or rid in _custom_specific_replies:
+                label = {"owner": "owner, asif",
+                         "win_lose": "win / lose maangna"}.get(rid, rid)
+                if cmd == "specific_remove":
+                    if rid in _deleted_builtin_specific:
+                        raise ValueError("That specific reply was deleted by the bot owner for all servers.")
+                    if rid in server_deleted:
+                        raise ValueError("That specific reply is already deleted in this server.")
+                    server_deleted.add(rid)
+                    message = f"Specific reply deleted from this server: {label}"
+                else:
+                    if rid not in server_deleted:
+                        raise ValueError("That deleted specific reply was not found in this server.")
+                    if rid in _deleted_builtin_specific:
+                        raise ValueError("That specific reply was deleted by the bot owner for all servers.")
+                    server_deleted.discard(rid)
+                    message = f"Specific reply restored in this server: {label}"
+            else:
+                raise ValueError("That specific reply was not found in this server.")
+            if not server_deleted:
+                _server_deleted_specific.pop(gid, None)
+            _specific_replies_save()
+            await _dash_result(reqid, "specific", gid,
+                               {"specific": _specific_rows(gid),
+                                "message": message})
+            print(f"Dashboard server specific {message} guild={gid}", flush=True)
+        else:  # specific_list
+            await _dash_result(reqid, "specific", gid,
+                               {"specific": _specific_rows(gid)})
+    except ValueError as e:
+        await _dash_result(reqid, "specific", gid,
+                           {"error": str(e), "specific": _specific_rows(gid)},
+                           ok=False)
+        print(f"Dashboard server specific failed guild={gid}: {e}", flush=True)
+
+
 async def _dashboard_exec(req):
     t = str(req.get("type", "")); d = str(req.get("details", "")).strip()
     reqid = str(req.get("req", "") or "")
@@ -2513,9 +2925,9 @@ async def _dashboard_exec(req):
         reqid = ""
     if t.startswith("owner_server_"):
         await _server_exec(t, d, reqid); return
-    if t in ("owner_tone_add", "owner_tone_remove", "owner_tone_list"):
+    if t in ("owner_tone_add", "owner_tone_remove", "owner_tone_restore", "owner_tone_list"):
         await _owner_tone_exec(t, d, reqid); return
-    if t in ("owner_specific_add", "owner_specific_remove", "owner_specific_list"):
+    if t in ("owner_specific_add", "owner_specific_remove", "owner_specific_restore", "owner_specific_list"):
         await _owner_specific_exec(t, d, reqid); return
     if t in ("owner_annchannels_add","owner_annchannels_remove","owner_annchannels_list") and " | " in d:
         gid, cid = [x.strip() for x in d.split(" | ",1)]
@@ -2698,9 +3110,30 @@ async def _avatar_queue_poller():
             await asyncio.sleep(15)
 
 
+async def _dashboard_exec_task(req):
+    # Har command alag task mein: ek lambi announcement (pacing ke sath
+    # kai channels) ke peeche Show Saved / search jaisi choti list
+    # command atki nahi rehti. Error aaye to result phir bhi dashboard
+    # ko jata hai, warna dashboard "taking long" par timeout khata tha.
+    try:
+        await _dashboard_exec(req)
+        print(f"Dashboard command executed: {req.get('type','')}",
+              flush=True)
+    except Exception as e:
+        print(f"Dashboard command error: {req.get('type','')} "
+              f"{type(e).__name__}: {str(e)[:120]}", flush=True)
+        reqid = str(req.get("req", "") or "")
+        if reqid:
+            await _dash_result(reqid, "error", "",
+                               {"error": str(e)[:200]}, ok=False)
+
+
 async def _dashboard_queue_poller():
     # Primary command route (ntfy publish is rate-limited): Worker writes
-    # signed commands to Firebase, bot polls every 5s, deletes after use.
+    # signed commands to Firebase, bot polls every 1s, deletes after use.
+    # 5s poll par dashboard list/search aksar "taking long" dikhata tha
+    # (Umair screenshot 2026-12-24). 1s poll = choti si GET (khali queue
+    # par sirf "null"), load na ke barabar hai.
     if not FIREBASE_DATABASE_URL or not _DASHBOARD_SECRET:
         print("Dashboard Firebase queue off (Firebase/secret not set)",
               flush=True)
@@ -2708,7 +3141,7 @@ async def _dashboard_queue_poller():
     print("Dashboard Firebase queue listening", flush=True)
     while True:
         try:
-            await asyncio.sleep(5)
+            await asyncio.sleep(1)
             session = _http_session()
             async with session.get(
                     _fb_url("dashboard_cmds"),
@@ -2720,19 +3153,27 @@ async def _dashboard_queue_poller():
             if not isinstance(cmds, dict) or not cmds:
                 continue
             for mid, req in list(cmds.items())[:20]:
-                try:
-                    async with session.delete(
-                            _fb_url(f"dashboard_cmds/{mid}"),
-                            timeout=aiohttp.ClientTimeout(total=10)) as r:
-                        await r.read()
-                except Exception:
-                    pass
                 if not isinstance(req, dict):
                     continue
                 if mid in _dashboard_seen:
                     continue
                 _dashboard_seen.add(mid)
-                if await _dashboard_seen_check(mid):
+
+                async def _delete_cmd(mid=mid):
+                    try:
+                        async with session.delete(
+                                _fb_url(f"dashboard_cmds/{mid}"),
+                                timeout=aiohttp.ClientTimeout(total=10)) as r:
+                            await r.read()
+                    except Exception:
+                        pass
+
+                # Delete aur seen-check ek sath: pehle ye dono (aur
+                # seen-check ke andar GET+PUT) ek ke baad ek chalte the,
+                # har command par kai round-trip lag jate the.
+                _seen = await asyncio.gather(
+                    _delete_cmd(), _dashboard_seen_check(mid))
+                if _seen[1]:
                     continue
                 import hmac as _hm, hashlib as _hl
                 _msg = (f"{req.get('type','')}|{req.get('details','')}|"
@@ -2754,9 +3195,7 @@ async def _dashboard_queue_poller():
                 if str(req.get("type", "")).startswith("owner_"):
                     print(f"Dashboard command received: {req.get('type','')}",
                           flush=True)
-                    await _dashboard_exec(req)
-                    print(f"Dashboard command executed: {req.get('type','')}",
-                          flush=True)
+                    asyncio.create_task(_dashboard_exec_task(req))
         except Exception as e:
             print(f"Dashboard queue error: {type(e).__name__}", flush=True)
             await asyncio.sleep(5)
@@ -6701,7 +7140,8 @@ async def tone(ctx, *, text: str = ""):
     _send = ctx.send
     async def send(*a, **kw):
         return await _send(*a, allowed_mentions=NO_PING, **kw)
-    tones = all_tones()
+    _gid = str(ctx.guild.id) if ctx.guild else ""
+    tones = all_tones(_gid)
     if not text:
         cur = tones[current_tone_key(ctx.message)][0]
         await send(f"🎭 Your tone in this channel: **{cur}**\n"
@@ -6726,8 +7166,12 @@ async def tone(ctx, *, text: str = ""):
         if key not in tones:
             key = next((k for k in tones
                         if k.replace("_", "") == key.replace("_", "")), key)
-        if key in BUILTIN_TONES:
-            await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be deleted.")
+        if key in _server_tones.get(_gid, {}):
+            await send(f"⚠️ **{_server_tones[_gid][key][0]}** is this server's tone. "
+                       "The server owner can delete it from the server dashboard.")
+            return
+        if key in BUILTIN_TONES and key in tones:
+            await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be deleted here.")
             return
         if key not in _custom_tones:
             await send(f"❌ Tone **{name}** not found. See `{PREFIX}tone list`.")
@@ -6735,12 +7179,19 @@ async def tone(ctx, *, text: str = ""):
         if _custom_tone_owners.get(key) != ctx.author.id:
             await send(f"⚠️ Tone **{_custom_tones[key][0]}** belongs to another user and cannot be deleted by you.")
             return
+        if len(all_tones()) <= 1:
+            await send("⚠️ At least one tone must remain.")
+            return
         display = _custom_tones[key][0]
         del _custom_tones[key]
         _custom_tone_owners.pop(key, None)
         for slot, chosen in list(_tone_choice.items()):
             if chosen == key:
-                _tone_choice[slot] = AI_DEFAULT_TONE
+                _tone_choice[slot] = _fallback_tone_key(slot.split(":", 1)[0])
+        for _g in list(_server_deleted_tones):
+            _server_deleted_tones[_g].discard(key)
+            if not _server_deleted_tones[_g]:
+                _server_deleted_tones.pop(_g, None)
         _tones_save()
         await send(f"🗑️ Tone deleted: **{display}**")
         return
@@ -6774,8 +7225,11 @@ async def tone(ctx, *, text: str = ""):
         await send(f"⚠️ **{parts[0]}** is a reserved tone name. Use a new name.")
         return
     if key in BUILTIN_TONES:
-        await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be overwritten. "
-                       "Use a new name.")
+        if key in _deleted_builtin_tones:
+            await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is deleted. The owner can restore it from the dashboard.")
+        else:
+            await send(f"⚠️ **{BUILTIN_TONES[key][0]}** is a built-in tone and cannot be overwritten. "
+                           "Use a new name.")
         return
     if len(prompt) < 10:
         await send(f"⚠️ Prompt is too short. Usage: `{PREFIX}tone <name> <prompt>`")
@@ -6788,6 +7242,9 @@ async def tone(ctx, *, text: str = ""):
     if key in _custom_tones and _custom_tone_owners.get(key) != ctx.author.id:
         await send(f"⚠️ Tone **{_custom_tones[key][0]}** already exists and "
                        "belongs to another user. Use a new name.")
+        return
+    if any(key in rows for rows in _server_tones.values()):
+        await send(f"⚠️ Tone **{parts[0]}** already exists. Use a new name.")
         return
     if key not in _custom_tones:
         owned = sum(1 for owner in _custom_tone_owners.values()

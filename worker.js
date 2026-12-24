@@ -79,7 +79,9 @@ async function readToken(env, t) {
 }
 const SERVER_CMDS = ["startbot","stopbot","maintenance_on","maintenance_off","stopmusic","say","sayall","leaveserver","timeout","untimeout",
   "kick","ban","unban","block","unblock","dmuser","nick","avatar","tone",
-  "membersearch","spamword_add","spamword_remove","spamword_list","blockedlist"].map(x => "owner_server_" + x);
+  "membersearch","spamword_add","spamword_remove","spamword_list","blockedlist",
+  "tone_add","tone_remove","tone_restore","tone_list",
+  "specific_add","specific_remove","specific_restore","specific_list"].map(x => "owner_server_" + x);
 /* Signed command -> Firebase queue (primary; ntfy publish is rate-limited).
    ntfy is only a fallback if the Firebase write fails. */
 async function queueCommand(env, type, details, req) {
