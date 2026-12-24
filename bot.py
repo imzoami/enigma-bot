@@ -2178,16 +2178,30 @@ def _fb_url(path):
 async def _dash_result(reqid, kind, gid, data, ok=True):
     if not reqid or not FIREBASE_DATABASE_URL:
         return
-    try:
-        session = _http_session()
-        async with session.put(
-                _fb_url(f"dashboard_results/{reqid}"),
-                json={"ts": int(time.time()), "ok": bool(ok), "kind": kind,
-                      "server": str(gid or ""), "data": data},
-                timeout=aiohttp.ClientTimeout(total=10)) as r:
-            await r.read()
-    except Exception as e:
-        print(f"Dashboard result save error: {type(e).__name__}", flush=True)
+    # Body khud encode karo: channel naam jaisi fancy unicode mein lone
+    # surrogate ho to aiohttp json= wala unicode escape Firebase reject
+    # kar sakta hai (400) aur result chup-chaap zaya ho jata tha.
+    body = json.dumps(
+        {"ts": int(time.time()), "ok": bool(ok), "kind": kind,
+         "server": str(gid or ""), "data": data},
+        ensure_ascii=False).encode("utf-8", "ignore")
+    for attempt in (0, 1):
+        try:
+            session = _http_session()
+            async with session.put(
+                    _fb_url(f"dashboard_results/{reqid}"), data=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=10)) as r:
+                _body = (await r.text())[:150]
+                if r.status == 200:
+                    return
+                print(f"Dashboard result save HTTP {r.status} "
+                      f"kind={kind} {_body}", flush=True)
+        except Exception as e:
+            print(f"Dashboard result save error: {type(e).__name__}",
+                  flush=True)
+        if attempt == 0:
+            await asyncio.sleep(0.5)
 
 
 async def _saved_ann_channels(gid):
@@ -2198,14 +2212,26 @@ async def _saved_ann_channels(gid):
                 _fb_url(f"saved_ann_channels/{gid}"),
                 timeout=aiohttp.ClientTimeout(total=8)) as r:
             v=await r.json() if r.status==200 else None
-        return [str(x) for x in v] if isinstance(v,list) else []
+        if isinstance(v, dict):
+            v = [v[k] for k in sorted(v, key=lambda k: int(k)
+                                       if str(k).isdigit() else 9999)]
+        return [str(x) for x in v
+                if str(x).isdigit()] if isinstance(v, list) else []
     except Exception:
         return []
 async def _save_ann_channels(gid, ids):
-    async with _http_session().put(
-            _fb_url(f"saved_ann_channels/{gid}"), json=ids,
-            timeout=aiohttp.ClientTimeout(total=8)) as r:
-        return r.status==200
+    try:
+        async with _http_session().put(
+                _fb_url(f"saved_ann_channels/{gid}"), json=ids,
+                timeout=aiohttp.ClientTimeout(total=8)) as r:
+            await r.read()
+            if r.status != 200:
+                print(f"Saved channels save HTTP {r.status} gid={gid}",
+                      flush=True)
+            return r.status == 200
+    except Exception as e:
+        print(f"Saved channels save error: {type(e).__name__}", flush=True)
+        return False
 # Broadcast (announcement / call-link repeat) pacing, 2026-12-24:
 # 429 ke doran bot 5 channels par foran try karke sab fail kar deta tha
 # (14:03 card, 14:10 repeat). Ab broadcast sends ke darmiyan chhota gap
@@ -2951,15 +2977,41 @@ async def _dashboard_exec(req):
         await _owner_tone_exec(t, d, reqid); return
     if t in ("owner_specific_add", "owner_specific_remove", "owner_specific_restore", "owner_specific_list"):
         await _owner_specific_exec(t, d, reqid); return
-    if t in ("owner_annchannels_add","owner_annchannels_remove","owner_annchannels_list") and " | " in d:
-        gid, cid = [x.strip() for x in d.split(" | ",1)]
-        if gid.isdigit():
-            ids=await _saved_ann_channels(gid)
-            if t.endswith("_add") and cid.isdigit() and cid not in ids: ids.append(cid); await _save_ann_channels(gid,ids)
-            if t.endswith("_remove") and cid in ids: ids.remove(cid); await _save_ann_channels(gid,ids)
-            g=bot.get_guild(int(gid))
-            rows=[{"id":i,"name":(g.get_channel(int(i)).name if g and g.get_channel(int(i)) else "Unknown")} for i in ids]
-            await _dash_result(reqid,"annchannels",gid,rows)
+    if t in ("owner_annchannels_add","owner_annchannels_remove","owner_annchannels_list"):
+        # Dashboard list par details "gid | " bhejta hai (cid khali) aur
+        # upar d.strip() trailing space kaat deta hai: "gid |" reh jata
+        # hai. Purana " | " check is par fail hota tha, koi result nahi
+        # jata tha aur Show Saved hamesha timeout khata tha (asal wajah).
+        gid, _, cid = d.partition("|")
+        gid, cid = gid.strip(), cid.strip()
+        if not gid.isdigit():
+            # Result lazmi: warna dashboard "taking long" par timeout
+            # khata hai, asal wajah kabhi nahi dikhti.
+            await _dash_result(reqid, "annchannels", gid,
+                               {"error": "Select a server first.",
+                                "channels": []}, ok=False)
+            return
+        ids = await _saved_ann_channels(gid)
+        save_err = ""
+        if t.endswith("_add") and cid.isdigit() and cid not in ids:
+            ids.append(cid)
+            if not await _save_ann_channels(gid, ids):
+                save_err = "Saved channels could not be saved. Try again."
+        if t.endswith("_remove") and cid in ids:
+            ids.remove(cid)
+            if not await _save_ann_channels(gid, ids):
+                save_err = "Saved channels could not be saved. Try again."
+        g = bot.get_guild(int(gid))
+        rows = []
+        for i in ids:
+            ch = g.get_channel(int(i)) if g else None
+            name = (ch.name if ch else "Unknown")[:100]
+            rows.append({"id": i, "name": name.encode(
+                "utf-8", "ignore").decode("utf-8")})
+        await _dash_result(reqid, "annchannels", gid,
+                           {"channels": rows,
+                            **({"error": save_err} if save_err else {})},
+                           ok=not save_err)
         return
     if t == "owner_announce" and " | " in d:
         target, text = d.split(" | ", 1)
