@@ -1,4 +1,3 @@
-// ---- util.js ----
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -189,9 +188,9 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
-// ---- b2.js ----
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
+
 
 let cachedKey = null; // {date, secret, keyBytes}
 
@@ -225,8 +224,8 @@ function b2Config(env) {
     endpoint,
     region,
     bucket: String(env.B2_BUCKET || '').trim(),
-    keyId: env.B2_KEY_ID,
-    secret: env.B2_APPLICATION_KEY,
+    keyId: String(env.B2_KEY_ID || '').trim(),
+    secret: String(env.B2_APPLICATION_KEY || '').trim(),
   };
 }
 
@@ -276,16 +275,16 @@ async function presign(cfg, method, key, expiresSec, signedHeaders = {}) {
 }
 
 // Server-side signed request (HEAD / GET range / copy / delete).
-async function b2Request(cfg, method, key, { headers = {}, query = '', body = undefined } = {}) {
+async function b2Request(cfg, method, key, { headers = {}, query = '', body = undefined, payloadHash = 'UNSIGNED-PAYLOAD' } = {}) {
   const now = new Date();
   const date = amzDate(now).slice(0, 8);
   const stamp = amzDate(now);
   const scope = `${date}/${cfg.region}/s3/aws4_request`;
-  const allHeaders = { host: b2Host(cfg), 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'x-amz-date': stamp, ...headers };
+  const allHeaders = { host: b2Host(cfg), 'x-amz-content-sha256': payloadHash, 'x-amz-date': stamp, ...headers };
   const signedNames = Object.keys(allHeaders).map((h) => h.toLowerCase()).sort();
   const lower = Object.fromEntries(Object.entries(allHeaders).map(([k, v]) => [k.toLowerCase(), v]));
   const canonicalHeaders = signedNames.map((h) => `${h}:${String(lower[h]).trim()}\n`).join('');
-  const canonicalRequest = [method, '/' + uriEncode(key, false), query, canonicalHeaders, signedNames.join(';'), 'UNSIGNED-PAYLOAD'].join('\n');
+  const canonicalRequest = [method, '/' + uriEncode(key, false), query, canonicalHeaders, signedNames.join(';'), payloadHash].join('\n');
   const stringToSign = ['AWS4-HMAC-SHA256', stamp, scope, await sha256Hex(canonicalRequest)].join('\n');
   const keyBytes = await signingKey(cfg.secret, date, cfg.region);
   const signature = hex(await hmacBytes(keyBytes, stringToSign));
@@ -332,16 +331,19 @@ async function b2Delete(cfg, key) {
 }
 
 async function b2PutStream(cfg, key, body, contentType, contentLength) {
+  const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+  const payloadHash = hex(await crypto.subtle.digest('SHA-256', bytes));
   const res = await b2Request(cfg, 'PUT', key, {
-    headers: { 'content-type': contentType, 'content-length': String(contentLength) },
-    body,
+    headers: { 'content-type': contentType },
+    body: bytes,
+    payloadHash,
   });
   if (!res.ok) throw await b2ErrorFrom(res);
   return res;
 }
 
-// ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
+
 
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
@@ -399,7 +401,6 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
-// ---- ai.js ----
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
@@ -474,7 +475,6 @@ async function aiReply(env, userText, settings = {}) {
   }
 }
 
-// ---- index.js ----
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
