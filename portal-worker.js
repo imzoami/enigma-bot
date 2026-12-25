@@ -1,13 +1,14 @@
 // Bot Portal direct backend (Cloudflare Worker, free plan)
 // Portal -> this Worker -> IVEX panel API directly. No agent/browser wait.
 // Secrets (set in Cloudflare, never in code/chat):
+//   PANEL_USERNAME  - IVEX panel login username (secret/var, never in code)
 //   PANEL_PASSWORD  - IVEX panel owner password
 //   OWNER_PASSWORD  - portal owner-control password (start/stop/restart/diagnostics)
 //   PORTAL_PIN      - optional shared PIN for public song/visit; if set, portal must send it
 // Vars:
 //   PANEL_BASE      - e.g. https://1644607-cb.ivex.club
 //   Optional exact panel paths if they differ: PANEL_START_PATH, PANEL_STOP_PATH,
-//   PANEL_RESTART_PATH, PANEL_DIAGNOSTICS_PATH, PANEL_STATUS_PATH
+//   PANEL_RESTART_PATH, PANEL_DIAGNOSTICS_PATH, PANEL_STATUS_PATH, PANEL_LOGOUT_PATH
 
 let cachedToken = null;
 
@@ -23,7 +24,7 @@ async function panelLogin(env) {
   const r = await fetch(env.PANEL_BASE + '/api/jack/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password: env.PANEL_PASSWORD }),
+    body: JSON.stringify({ username: env.PANEL_USERNAME || '', email: env.PANEL_USERNAME || '', password: env.PANEL_PASSWORD }),
   });
   const data = await r.json().catch(() => ({}));
   if (!data.success || !data.data?.token) throw new Error(data.message || 'Panel login failed');
@@ -101,6 +102,8 @@ const CONTROL = {
                  paths: ['/api/jack/restart', '/api/jack/bot/restart', '/api/jack/controls/restart', '/api/jack/restart-bot'] },
   diagnostics: { env: 'PANEL_DIAGNOSTICS_PATH', method: 'GET',  label: 'Diagnostics',
                  paths: ['/api/jack/diagnostics', '/api/jack/diagnostic', '/api/jack/health', '/api/jack/controls/diagnostics'] },
+  'logout-all': { env: 'PANEL_LOGOUT_PATH', method: 'POST', label: 'All panel sessions logged out',
+                 paths: ['/api/jack/logout-all', '/api/jack/logout-all-sessions', '/api/jack/controls/logout-all', '/api/jack/auth/logout-all'] },
 };
 
 export default {
@@ -143,6 +146,7 @@ export default {
             return json({ success: false, status: 'error',
               message: 'Panel control endpoint not found. Set ' + spec.env + ' on the Worker.' }, 502);
           const ok = res.data.success !== false && res.status < 400;
+          if (ok && action === 'logout-all') cachedToken = null;
           return json(ok
             ? { success: true, status: action, message: res.data.message || spec.label, result: res.data }
             : { success: false, status: 'error', message: res.data.message || (spec.label + ' failed'), result: res.data },
