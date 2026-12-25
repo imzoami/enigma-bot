@@ -193,7 +193,6 @@ function jpegMagicOk(first16) {
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
-
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -341,7 +340,6 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 
 // ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
-
 
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
@@ -613,6 +611,7 @@ async function cleanupExpiredUploads(env, limit = 5) {
       'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
     ).bind(del.size_bytes).run();
     if (v.incomplete_key) { try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ } }
+    await releaseUploadCounters(env, v);
     removed++;
   }
   return removed;
@@ -760,10 +759,10 @@ async function uploadStart(env, request) {
   try {
     await env.DB.prepare(
       `INSERT INTO videos (id, status, title, ludo_username, video_date, content_type, size_bytes,
-         incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at)
-       VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)`,
+         incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at, upload_day, upload_scope)
+       VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)`,
     ).bind(id, title, ludoUsername, videoDate, contentType, size, incompleteKey,
-      await completeTokenHash(env, completeToken), nowSec() + 3600, nowSec()).run();
+      await completeTokenHash(env, completeToken), nowSec() + 3600, nowSec(), day, scope).run();
   } catch (e) {
     await releaseCounter(env, day, 'uploads_started', scope);
     await releaseCounter(env, day, 'uploads_started', 'global');
@@ -784,6 +783,13 @@ async function loadUpload(env, id, token) {
   return v;
 }
 
+// Failed/cancelled uploads must not count toward daily limits.
+async function releaseUploadCounters(env, v) {
+  if (!v || !v.upload_day) return;
+  await releaseCounter(env, v.upload_day, 'uploads_started', 'global');
+  if (v.upload_scope) await releaseCounter(env, v.upload_day, 'uploads_started', v.upload_scope);
+}
+
 async function uploadComplete(env, request, id) {
   const body = await bodyJson(request);
   const v = await loadUpload(env, id, body.complete_token);
@@ -800,6 +806,7 @@ async function uploadComplete(env, request, id) {
       await env.DB.prepare(
         'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
       ).bind(del.size_bytes).run();
+      await releaseUploadCounters(env, v);
     }
     return err(400, 'verification_failed', message);
   };
@@ -860,6 +867,18 @@ async function uploadFailReport(env, request, id) {
   if (!v) return err(404, 'not_found', 'Upload not found.');
   const detail = cleanStr(body.error, 120) || 'Failed to fetch';
   try { await activity(env, 'upload_client_failed', 'video', id, null, null, detail); } catch { /* best effort */ }
+  if (v.status === 'uploading') {
+    const del = await env.DB.prepare(
+      "DELETE FROM videos WHERE id = ?1 AND status = 'uploading' RETURNING size_bytes",
+    ).bind(id).first();
+    if (del) {
+      await env.DB.prepare(
+        'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+      ).bind(del.size_bytes).run();
+      await releaseUploadCounters(env, v);
+      try { await b2Delete(b2Config(env), v.incomplete_key); } catch { /* lifecycle backstop */ }
+    }
+  }
   return json({ ok: true }, 200, NO_STORE);
 }
 
@@ -876,6 +895,7 @@ async function uploadCancel(env, request, id) {
         'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
       ).bind(del.size_bytes).run();
       try { await b2Delete(b2Config(env), v.incomplete_key); } catch { /* lifecycle backstop */ }
+      await releaseUploadCounters(env, v);
     }
   }
   // Already completed/reviewed uploads cannot be cancelled; report real status.
@@ -1012,8 +1032,8 @@ async function ticketFollowUp(env, request) {
 // ---------- admin auth ----------
 async function adminLogin(env, request) {
   const body = await bodyJson(request);
-  // No Turnstile on admin login (Umair rule: verification only on Videos).
-  // Brute-force protection stays: per-IP + global failed-login rate limits below.
+  // No Turnstile on admin login (Umair rule: verification only on video upload).
+  // Protection stays: password check + failed-attempt rate limit below.
   const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
   const scope = await ipScope(env, request);
   const failures = await counterValue(env, windowKey, 'login_failures', scope);
