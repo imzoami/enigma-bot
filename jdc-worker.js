@@ -190,7 +190,6 @@ function jpegMagicOk(first16) {
 
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
-
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -274,7 +273,7 @@ async function presign(cfg, method, key, expiresSec, signedHeaders = {}) {
 }
 
 // Server-side signed request (HEAD / GET range / copy / delete).
-async function b2Request(cfg, method, key, { headers = {}, query = '', body = undefined, payloadHash = 'UNSIGNED-PAYLOAD' } = {}) {
+async function b2Request(cfg, method, key, { headers = {}, query = '', body = undefined, payloadHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' } = {}) {
   const now = new Date();
   const date = amzDate(now).slice(0, 8);
   const stamp = amzDate(now);
@@ -297,7 +296,7 @@ async function b2Request(cfg, method, key, { headers = {}, query = '', body = un
 async function b2Head(cfg, key) {
   const res = await b2Request(cfg, 'HEAD', key);
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`B2 HEAD ${key} failed: ${res.status}`);
+  if (!res.ok) throw new B2Error(res.status, '', `HEAD ${key} failed`);
   return {
     size: Number(res.headers.get('content-length')),
     contentType: res.headers.get('content-type'),
@@ -307,7 +306,7 @@ async function b2Head(cfg, key) {
 
 async function b2GetRange(cfg, key, start, end) {
   const res = await b2Request(cfg, 'GET', key, { headers: { range: `bytes=${start}-${end}` } });
-  if (!res.ok && res.status !== 206) throw new Error(`B2 GET ${key} failed: ${res.status}`);
+  if (!res.ok && res.status !== 206) throw await b2ErrorFrom(res);
   return res;
 }
 
@@ -317,14 +316,18 @@ async function b2Copy(cfg, fromKey, toKey) {
   });
   const text = await res.text();
   // S3 copy can return 200 with an embedded <Error>; check both.
-  if (!res.ok || text.includes('<Error>')) throw new Error(`B2 copy ${fromKey} -> ${toKey} failed: ${res.status}`);
+  if (!res.ok || text.includes('<Error>')) {
+    const code = (/<Code>([^<]+)<\/Code>/.exec(text) || [])[1] || '';
+    const msg = (/<Message>([^<]+)<\/Message>/.exec(text) || [])[1] || '';
+    throw new B2Error(res.status, code, msg || `copy ${fromKey} failed`);
+  }
   const etagMatch = /<ETag>"?([^"<]+)"?<\/ETag>/.exec(text);
   return { etag: etagMatch ? etagMatch[1] : null };
 }
 
 async function b2Delete(cfg, key) {
   const res = await b2Request(cfg, 'DELETE', key);
-  if (!res.ok && res.status !== 404) throw new Error(`B2 DELETE ${key} failed: ${res.status}`);
+  if (!res.ok && res.status !== 404) throw await b2ErrorFrom(res);
   // S3 delete without versionId hides the object; lifecycle permanently
   // deletes hidden versions within 1 day (design 9.5).
 }
@@ -342,7 +345,6 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 }
 
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
-
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
@@ -477,7 +479,6 @@ async function aiReply(env, userText, settings = {}) {
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
 // Visitors never receive pending-video or ticket data.
-
 const NO_STORE = { 'cache-control': 'no-store' };
 const MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -814,6 +815,18 @@ async function releaseUploadCounters(env, v) {
 }
 
 async function uploadComplete(env, request, id) {
+  try { return await uploadCompleteInner(env, request, id); }
+  catch (e) {
+    if (e && (e.status || e.code)) {
+      const cfg = b2Config(env);
+      const detail = `B2 status=${e.status || 'none'} code=${e.code || 'none'} message=${String(e.b2Message || e.message || '').slice(0, 200)} endpoint=${cfg.endpoint || 'missing'} bucket=${cfg.bucket || 'missing'} region=${cfg.region || 'missing'}`;
+      try { await activity(env, 'upload_storage_failed', 'video', id, null, null, detail); } catch { /* best effort */ }
+      return err(502, 'storage_failed', `Upload failed at the storage step (storage error ${[e.status, e.code].filter(Boolean).join(' ') || e.message}). Please try again.`);
+    }
+    throw e;
+  }
+}
+async function uploadCompleteInner(env, request, id) {
   const body = await bodyJson(request);
   const v = await loadUpload(env, id, body.complete_token);
   if (!v) return err(404, 'not_found', 'Upload not found.');
