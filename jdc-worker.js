@@ -215,13 +215,36 @@ const uriEncode = (s, encodeSlash = true) =>
 // env: B2_ENDPOINT (e.g. s3.eu-central-003.backblazeb2.com), B2_REGION (eu-central-003),
 //      B2_BUCKET, B2_KEY_ID, B2_APPLICATION_KEY (secrets, set outside chat)
 function b2Config(env) {
+  // Accept endpoint with or without scheme/path; region must match endpoint.
+  const endpoint = String(env.B2_ENDPOINT || '').trim()
+    .replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  let region = String(env.B2_REGION || '').trim();
+  const m = /^s3\.([a-z0-9-]+)\.backblazeb2\.com$/.exec(endpoint);
+  if (m) region = m[1]; // endpoint is the source of truth for signing region
   return {
-    endpoint: env.B2_ENDPOINT,
-    region: env.B2_REGION,
-    bucket: env.B2_BUCKET,
+    endpoint,
+    region,
+    bucket: String(env.B2_BUCKET || '').trim(),
     keyId: env.B2_KEY_ID,
     secret: env.B2_APPLICATION_KEY,
   };
+}
+
+class B2Error extends Error {
+  constructor(status, code, message) {
+    super(`B2 error ${status}${code ? ' ' + code : ''}`);
+    this.status = status; this.code = code || ''; this.b2Message = message || '';
+  }
+}
+
+async function b2ErrorFrom(res) {
+  let code = ''; let message = '';
+  try {
+    const text = await res.text();
+    code = (/<Code>([^<]+)<\/Code>/.exec(text) || [])[1] || '';
+    message = (/<Message>([^<]+)<\/Message>/.exec(text) || [])[1] || '';
+  } catch { /* body unreadable */ }
+  return new B2Error(res.status, code, message.slice(0, 200));
 }
 const b2Host = (cfg) => `${cfg.bucket}.${cfg.endpoint}`;
 const b2Url = (cfg, key) => `https://${b2Host(cfg)}/${uriEncode(key, false)}`;
@@ -311,7 +334,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
     headers: { 'content-type': contentType, 'content-length': String(contentLength) },
     body,
   });
-  if (!res.ok) throw new Error(`B2 PUT ${key} failed: ${res.status}`);
+  if (!res.ok) throw await b2ErrorFrom(res);
   return res;
 }
 
@@ -791,9 +814,18 @@ async function uploadFile(env, request, id) {
   }
   if (!request.body) return err(400, 'empty_upload', 'Upload was not received. Please try again.');
   try {
-    await b2PutStream(b2Config(env), v.incomplete_key, request.body, v.content_type, v.size_bytes);
-  } catch {
-    return err(502, 'storage_failed', 'Upload failed at the storage step. Please try again. Large videos may need Wi-Fi.');
+    // Buffer first: exact byte length for signing, no stream/duplex quirks.
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.length !== v.size_bytes) {
+      return err(400, 'size_mismatch', 'Uploaded file size does not match. Please try again.');
+    }
+    await b2PutStream(b2Config(env), v.incomplete_key, bytes, v.content_type, v.size_bytes);
+  } catch (e) {
+    const code = e && e.code ? ` ${e.code}` : '';
+    const status = e && e.status ? ` ${e.status}` : '';
+    try { await activity(env, 'upload_storage_failed', 'video', id, null, null, `B2${status}${code}`.trim()); } catch { /* log best effort */ }
+    return err(502, 'storage_failed',
+      `Upload failed at the storage step (storage error${status}${code}). Please try again. Large videos may need Wi-Fi.`);
   }
   return json({ video_id: id, status: 'uploaded' }, 200, NO_STORE);
 }
