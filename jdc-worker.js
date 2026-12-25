@@ -1,3 +1,4 @@
+// ---- util.js ----
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -188,8 +189,10 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
+// ---- b2.js ----
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
+
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -344,7 +347,9 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
+// ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
+
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
@@ -401,6 +406,7 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
+// ---- ai.js ----
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
@@ -475,10 +481,12 @@ async function aiReply(env, userText, settings = {}) {
   }
 }
 
+// ---- index.js ----
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
 // Visitors never receive pending-video or ticket data.
+
 const NO_STORE = { 'cache-control': 'no-store' };
 const MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -832,7 +840,6 @@ async function uploadCompleteInner(env, request, id) {
   if (!v) return err(404, 'not_found', 'Upload not found.');
   if (v.status !== 'uploading') return json({ video_id: id, status: v.status }, 200, NO_STORE); // idempotent
   const cfg = b2Config(env);
-  const head = await b2Head(cfg, v.incomplete_key);
   const fail = async (message) => {
     try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ }
     const del = await env.DB.prepare(
@@ -846,22 +853,26 @@ async function uploadCompleteInner(env, request, id) {
     }
     return err(400, 'verification_failed', message);
   };
-  if (!head) return fail('Upload was not received. Please try again.');
-  if (head.size !== v.size_bytes) return fail('Uploaded file size does not match. Please try again.');
-  if (head.contentType && head.contentType !== v.content_type) return fail(MSG.wrongType);
-  // Magic bytes: first 16 bytes only, never the whole file.
-  const rangeRes = await b2GetRange(cfg, v.incomplete_key, 0, 15);
+  // Verify via GET range (no HEAD): total size from Content-Range,
+  // type from Content-Type, magic bytes from first 16 bytes.
+  let rangeRes;
+  try { rangeRes = await b2GetRange(cfg, v.incomplete_key, 0, 15); }
+  catch (e) { if (e && e.status === 404) return fail('Upload was not received. Please try again.'); throw e; }
+  const total = Number((/\/(\d+)$/.exec(rangeRes.headers.get('content-range') || '') || [])[1] || 0);
+  if (total && total !== v.size_bytes) return fail('Uploaded file size does not match. Please try again.');
+  const gotType = (rangeRes.headers.get('content-type') || '').split(';')[0].trim();
+  if (gotType && gotType !== v.content_type) return fail(MSG.wrongType);
   const first16 = new Uint8Array(await rangeRes.arrayBuffer());
   if (!magicOk(v.content_type, first16)) return fail(MSG.wrongType);
+  const headEtag = (rangeRes.headers.get('etag') || '').replace(/"/g, '');
 
   const ext = VIDEO_TYPES[v.content_type];
   const pendingKey = `pending/${id}.${ext}`;
-  await b2Copy(cfg, v.incomplete_key, pendingKey);
-  const pendingHead = await b2Head(cfg, pendingKey);
+  const copied = await b2Copy(cfg, v.incomplete_key, pendingKey);
   const claimed = await env.DB.prepare(
     `UPDATE videos SET status = 'pending', pending_key = ?2, pending_etag = ?3, updated_at = ?4
      WHERE id = ?1 AND status = 'uploading' RETURNING id`,
-  ).bind(id, pendingKey, pendingHead ? pendingHead.etag : head.etag, nowSec()).first();
+  ).bind(id, pendingKey, (copied && copied.etag) || headEtag || null, nowSec()).first();
   try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ }
   return json({ video_id: id, status: claimed ? 'pending' : 'pending' }, 200, NO_STORE);
 }
