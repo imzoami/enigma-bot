@@ -193,6 +193,7 @@ function jpegMagicOk(first16) {
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
+
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -340,6 +341,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 
 // ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
+
 
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
@@ -577,6 +579,24 @@ async function verifyTurnstile(env, request, token, action) {
   return true;
 }
 
+// Video verification once per page session: signed token kept only in
+// frontend memory, so a page refresh asks for verification again.
+async function makeUploadSession(env, request) {
+  const exp = nowSec() + 2 * 3600;
+  const payload = `${exp}.${await ipScope(env, request)}`;
+  const sig = await hmacHex(env.SESSION_SECRET || env.TICKET_PEPPER || '', 'upload-session:' + payload);
+  return `${payload}.${sig}`;
+}
+async function validUploadSession(env, request, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return false;
+  const [exp, scope, sig] = parts;
+  if (Number(exp) < nowSec()) return false;
+  if (scope !== await ipScope(env, request)) return false;
+  const expected = await hmacHex(env.SESSION_SECRET || env.TICKET_PEPPER || '', `upload-session:${exp}.${scope}`);
+  return timingSafeEqual(sig, expected);
+}
+
 // ---------- opportunistic orphan cleanup (bounded, no schedule) ----------
 async function cleanupExpiredUploads(env, limit = 5) {
   const cfg = b2Config(env);
@@ -642,6 +662,7 @@ async function publicBootstrap(env, request) {
     } : { name: '', description: '', image_url: '', media: null, video: null },
     support_categories: Array.isArray(s['support.categories']) ? s['support.categories'] : [],
     turnstile_site_key: env.TURNSTILE_SITE_KEY || '',
+    app_version: '2026-12-25-worker-upload-v2',
     upload_limits: { max_video_mb: capsOf(s)['caps.max_video_mb'] },
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -690,7 +711,8 @@ async function uploadStart(env, request) {
   const s = await loadSettings(env);
   if (!menuOf(s).videos) return err(403, 'videos_closed', MSG.uploadsClosed);
   const body = await bodyJson(request);
-  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'upload'))) {
+  const sessionOk = await validUploadSession(env, request, body.upload_session_token);
+  if (!sessionOk && !(await verifyTurnstile(env, request, body.turnstile_token, 'upload'))) {
     return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
   }
   const caps = capsOf(s);
@@ -751,7 +773,8 @@ async function uploadStart(env, request) {
   const uploadUrl = await presign(b2Config(env), 'PUT', incompleteKey, 600, {
     'content-type': contentType, 'content-length': String(size),
   });
-  return json({ video_id: id, upload_url: uploadUrl, complete_token: completeToken, expires_in: 600 }, 201, NO_STORE);
+  try { await activity(env, 'upload_started', 'video', id); } catch { /* best effort */ }
+  return json({ video_id: id, upload_url: uploadUrl, complete_token: completeToken, upload_session_token: await makeUploadSession(env, request), expires_in: 600 }, 201, NO_STORE);
 }
 
 async function loadUpload(env, id, token) {
@@ -830,6 +853,16 @@ async function uploadFile(env, request, id) {
   return json({ video_id: id, status: 'uploaded' }, 200, NO_STORE);
 }
 
+
+async function uploadFailReport(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await loadUpload(env, id, body.complete_token);
+  if (!v) return err(404, 'not_found', 'Upload not found.');
+  const detail = cleanStr(body.error, 120) || 'Failed to fetch';
+  try { await activity(env, 'upload_client_failed', 'video', id, null, null, detail); } catch { /* best effort */ }
+  return json({ ok: true }, 200, NO_STORE);
+}
+
 async function uploadCancel(env, request, id) {
   const body = await bodyJson(request);
   const v = await loadUpload(env, id, body.complete_token);
@@ -886,9 +919,6 @@ async function createTicket(env, request, source) {
   const s = await loadSettings(env);
   if (!menuOf(s).support) return err(403, 'support_closed', MSG.supportClosed);
   const body = await bodyJson(request);
-  if (!(await verifyTurnstile(env, request, body.turnstile_token, source === 'portal' ? 'support-us' : 'ticket'))) {
-    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
-  }
   const caps = capsOf(s);
   const name = cleanStr(body.name, 60);
   const question = cleanStr(source === 'portal' ? body.message : body.question, 2000);
@@ -951,9 +981,6 @@ async function ticketFollowUp(env, request) {
   const s = await loadSettings(env);
   const caps = capsOf(s);
   const body = await bodyJson(request);
-  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'ticket-follow-up'))) {
-    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
-  }
   const hourWindow = `${utcDay()}:${Math.floor(nowSec() / 3600)}`;
   const scope = await ipScope(env, request);
   if (!(await reserveCounter(env, hourWindow, 'ticket_follow_ups', scope, caps['caps.ticket_status_per_ip_hour']))) {
@@ -985,9 +1012,8 @@ async function ticketFollowUp(env, request) {
 // ---------- admin auth ----------
 async function adminLogin(env, request) {
   const body = await bodyJson(request);
-  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'admin-login'))) {
-    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
-  }
+  // No Turnstile on admin login (Umair rule: verification only on Videos).
+  // Brute-force protection stays: per-IP + global failed-login rate limits below.
   const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
   const scope = await ipScope(env, request);
   const failures = await counterValue(env, windowKey, 'login_failures', scope);
@@ -1706,6 +1732,8 @@ export default {
       if (path === '/api/uploads/start' && method === 'POST') return await uploadStart(env, request);
       m = /^\/api\/uploads\/([\w-]+)\/file$/.exec(path);
       if (m && method === 'PUT') return await uploadFile(env, request, m[1]);
+      m = /^\/api\/uploads\/([\w-]+)\/fail-report$/.exec(path);
+      if (m && method === 'POST') return await uploadFailReport(env, request, m[1]);
       m = /^\/api\/uploads\/([\w-]+)\/(complete|cancel|refresh-url)$/.exec(path);
       if (m && method === 'POST') {
         if (m[2] === 'complete') return await uploadComplete(env, request, m[1]);
