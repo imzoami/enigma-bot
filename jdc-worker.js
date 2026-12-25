@@ -1,4 +1,4 @@
-// ---- util.js ----
+// ===== util.js =====
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -189,10 +189,9 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
-// ---- b2.js ----
+// ===== b2.js =====
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
-
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -338,9 +337,8 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
-// ---- auth.js ----
+// ===== auth.js =====
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
-
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
@@ -397,7 +395,7 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
-// ---- ai.js ----
+// ===== ai.js =====
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
@@ -472,12 +470,11 @@ async function aiReply(env, userText, settings = {}) {
   }
 }
 
-// ---- index.js ----
+// ===== index.js =====
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
 // Visitors never receive pending-video or ticket data.
-
 const NO_STORE = { 'cache-control': 'no-store' };
 const MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -757,12 +754,25 @@ async function uploadStart(env, request) {
   const completeToken = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   try {
-    await env.DB.prepare(
-      `INSERT INTO videos (id, status, title, ludo_username, video_date, content_type, size_bytes,
-         incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at, upload_day, upload_scope)
-       VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)`,
-    ).bind(id, title, ludoUsername, videoDate, contentType, size, incompleteKey,
-      await completeTokenHash(env, completeToken), nowSec() + 3600, nowSec(), day, scope).run();
+    const tokenHash = await completeTokenHash(env, completeToken);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO videos (id, status, title, ludo_username, video_date, content_type, size_bytes,
+           incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at, upload_day, upload_scope)
+         VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)`,
+      ).bind(id, title, ludoUsername, videoDate, contentType, size, incompleteKey,
+        tokenHash, nowSec() + 3600, nowSec(), day, scope).run();
+    } catch (e) {
+      // Older live D1 may not have upload_day/upload_scope yet: retry without
+      // them so upload still works; limit release then uses created_at day.
+      if (!/upload_day|upload_scope|no such column/i.test(String(e && e.message))) throw e;
+      await env.DB.prepare(
+        `INSERT INTO videos (id, status, title, ludo_username, video_date, content_type, size_bytes,
+           incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at)
+         VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)`,
+      ).bind(id, title, ludoUsername, videoDate, contentType, size, incompleteKey,
+        tokenHash, nowSec() + 3600, nowSec()).run();
+    }
   } catch (e) {
     await releaseCounter(env, day, 'uploads_started', scope);
     await releaseCounter(env, day, 'uploads_started', 'global');
@@ -785,9 +795,11 @@ async function loadUpload(env, id, token) {
 
 // Failed/cancelled uploads must not count toward daily limits.
 async function releaseUploadCounters(env, v) {
-  if (!v || !v.upload_day) return;
-  await releaseCounter(env, v.upload_day, 'uploads_started', 'global');
-  if (v.upload_scope) await releaseCounter(env, v.upload_day, 'uploads_started', v.upload_scope);
+  if (!v) return;
+  const day = v.upload_day || (v.created_at ? new Date(v.created_at * 1000).toISOString().slice(0, 10) : null);
+  if (!day) return;
+  await releaseCounter(env, day, 'uploads_started', 'global');
+  if (v.upload_scope) await releaseCounter(env, day, 'uploads_started', v.upload_scope);
 }
 
 async function uploadComplete(env, request, id) {
@@ -1814,7 +1826,10 @@ export default {
       }
       return err(404, 'not_found', 'Not found.');
     } catch (e) {
-      console.error('worker error', e && e.message);
+      const detail = String((e && e.message) || 'unknown error')
+        .replace(/(password|token|secret|key)\s*[:=]\s*\S+/gi, '$1=[redacted]').slice(0, 300);
+      console.error('worker error', detail);
+      try { await activity(env, 'server_error', 'route', path, null, null, detail); } catch { /* best effort */ }
       return err(500, 'server_error', 'Something went wrong. Please try again later.');
     }
   },
