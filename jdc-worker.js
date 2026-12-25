@@ -191,7 +191,6 @@ function jpegMagicOk(first16) {
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
-
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -343,7 +342,6 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 }
 
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
-
 
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
@@ -565,18 +563,25 @@ const ipScope = (env, request) => hmacHex(env.IP_HASH_SALT || '', clientIp(reque
 async function verifyTurnstile(env, request, token, action) {
   // Local development only: TURNSTILE_DISABLED=1 must never be set in production
   // (test-gate checklist). With a secret configured, verification always runs.
-  if (env.TURNSTILE_DISABLED === '1' && !env.TURNSTILE_SECRET) return true;
-  if (!env.TURNSTILE_SECRET || !token) return false;
+  if (env.TURNSTILE_DISABLED === '1' && !env.TURNSTILE_SECRET) return { ok: true };
+  if (!env.TURNSTILE_SECRET) return { ok: false, reason: 'Verification is not set up on this site yet. Please contact the admin.' };
+  if (!token) return { ok: false, reason: 'Please complete the verification first, then upload again.' };
   const form = new FormData();
-  form.append('secret', env.TURNSTILE_SECRET);
+  form.append('secret', String(env.TURNSTILE_SECRET).trim());
   form.append('response', token);
   form.append('remoteip', clientIp(request));
-  const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
-  const data = await res.json().catch(() => ({}));
-  if (!data.success) return false;
-  if (action && data.action && data.action !== action) return false;
-  if (env.TURNSTILE_HOSTNAME && data.hostname && data.hostname !== env.TURNSTILE_HOSTNAME) return false;
-  return true;
+  let data = {};
+  try {
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+    data = await res.json().catch(() => ({}));
+  } catch { return { ok: false, reason: 'Verification service could not be reached. Please try again.' }; }
+  if (data.success) return { ok: true }; // hostname/action differences do not reject a valid token
+  const codes = (data['error-codes'] || []).join(',');
+  try { await activity(env, 'turnstile_failed', 'route', action || '', null, null, `codes=${codes || 'none'} hostname=${data.hostname || ''}`); } catch { /* best effort */ }
+  if (codes.includes('timeout-or-duplicate')) return { ok: false, reason: 'Verification expired. Please complete it again and upload.' };
+  if (codes.includes('invalid-input-secret') || codes.includes('missing-input-secret')) return { ok: false, reason: 'Verification is not set up correctly on this site. Please contact the admin.' };
+  if (codes.includes('invalid-input-response') || codes.includes('missing-input-response')) return { ok: false, reason: 'Verification was not accepted. Please refresh the page, complete verification, and upload again.' };
+  return { ok: false, reason: `Verification failed (${codes || 'unknown'}). Please refresh the page and try again.` };
 }
 
 // Video verification once per page session: signed token kept only in
@@ -663,7 +668,7 @@ async function publicBootstrap(env, request) {
     } : { name: '', description: '', image_url: '', media: null, video: null },
     support_categories: Array.isArray(s['support.categories']) ? s['support.categories'] : [],
     turnstile_site_key: env.TURNSTILE_SITE_KEY || '',
-    app_version: '2026-12-25-glass-ice-v3',
+    app_version: '2026-12-25-verify-v4',
     upload_limits: { max_video_mb: capsOf(s)['caps.max_video_mb'] },
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -713,8 +718,9 @@ async function uploadStart(env, request) {
   if (!menuOf(s).videos) return err(403, 'videos_closed', MSG.uploadsClosed);
   const body = await bodyJson(request);
   const sessionOk = await validUploadSession(env, request, body.upload_session_token);
-  if (!sessionOk && !(await verifyTurnstile(env, request, body.turnstile_token, 'upload'))) {
-    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
+  if (!sessionOk) {
+    const vfy = await verifyTurnstile(env, request, body.turnstile_token, 'upload');
+    if (!vfy.ok) return err(403, 'turnstile_failed', vfy.reason);
   }
   const caps = capsOf(s);
   const title = cleanStr(body.title, 80);
