@@ -284,7 +284,8 @@ async function b2Request(cfg, method, key, { headers = {}, query = '', body = un
   const allHeaders = { host: b2Host(cfg), 'x-amz-content-sha256': payloadHash, 'x-amz-date': stamp, ...headers };
   // Sign only stable headers. Range/content-type/copy-source are sent
   // unsigned so a runtime rewrite cannot break the signature.
-  const signedNames = ['host', 'x-amz-content-sha256', 'x-amz-date'];
+  const signedNames = ['host', 'x-amz-content-sha256', 'x-amz-date',
+    ...(headers['x-amz-copy-source'] ? ['x-amz-copy-source'] : [])].sort();
   const lower = Object.fromEntries(Object.entries(allHeaders).map(([k, v]) => [k.toLowerCase(), v]));
   const canonicalHeaders = signedNames.map((h) => `${h}:${String(lower[h]).trim()}\n`).join('');
   const canonicalRequest = [method, '/' + uriEncode(key, false), query, canonicalHeaders, signedNames.join(';'), payloadHash].join('\n');
