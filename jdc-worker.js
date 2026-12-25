@@ -1,0 +1,1616 @@
+// JDC API Worker — single-file bundle for Cloudflare dashboard paste.
+// Generated from worker/src/{util,b2,auth,index}.js (imports inlined). No secrets in this file.
+// Bindings/vars/secrets are set in Cloudflare dashboard: D1 binding DB, vars B2_*/TURNSTILE_*, secrets per DEPLOY-PREP.md.
+
+// ===== util.js =====
+// Pure helpers shared by the Worker and the local tests.
+const enc = new TextEncoder();
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
+const uuid = () => crypto.randomUUID();
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...extraHeaders },
+  });
+}
+function err(status, code, message) {
+  return json({ error: { code, message } }, status, { 'cache-control': 'no-store' });
+}
+
+const b64url = (bytes) =>
+  btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function b64urlDecode(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+async function sha256Hex(text) {
+  return hex(await crypto.subtle.digest('SHA-256', enc.encode(text)));
+}
+async function hmacHex(secret, text) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, enc.encode(text)));
+}
+async function hmacBytes(secretBytes, text) {
+  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(text)));
+}
+
+// Constant-time string compare (lengths of hashes are not secret).
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// --- Ticket code: JDC-XXXX-XXXX-XXXX, Crockford base32 (no I,L,O,U), 60-bit ---
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+function makeTicketCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8)); // 64 bits, take 60
+  let bits = 0n;
+  for (const b of bytes) bits = (bits << 8n) | BigInt(b);
+  bits &= (1n << 60n) - 1n;
+  let chars = '';
+  for (let i = 0; i < 12; i++) {
+    chars = CROCKFORD[Number(bits & 31n)] + chars;
+    bits >>= 5n;
+  }
+  return `JDC-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+function normalizeTicketCode(input) {
+  if (typeof input !== 'string') return null;
+  const cleaned = input.toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/^JDC/, '');
+  if (!/^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$/.test(cleaned)) return null;
+  return `JDC-${cleaned.slice(0, 4)}-${cleaned.slice(4, 8)}-${cleaned.slice(8, 12)}`;
+}
+
+// --- Video type / magic bytes ---
+const VIDEO_TYPES = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+};
+function magicOk(contentType, first16) {
+  if (!first16 || first16.length < 8) return false;
+  if (contentType === 'video/webm') {
+    return first16[0] === 0x1a && first16[1] === 0x45 && first16[2] === 0xdf && first16[3] === 0xa3;
+  }
+  // MP4/MOV: 'ftyp' box type at bytes 4..8
+  return String.fromCharCode(first16[4], first16[5], first16[6], first16[7]) === 'ftyp';
+}
+
+// --- Menu fallback: Home -> Videos -> Support, else closed ---
+function firstEnabledPage(menu) {
+  if (menu.home) return 'home';
+  if (menu.videos) return 'videos';
+  if (menu.support) return 'support';
+  return 'closed';
+}
+
+// --- Social URL validation: https + matching host, empty hides icon ---
+const SOCIAL_HOSTS = {
+  facebook: 'facebook.com',
+  instagram: 'instagram.com',
+  snapchat: 'snapchat.com',
+};
+function validSocialUrl(network, value) {
+  if (value === '') return true;
+  let u;
+  try { u = new URL(value); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  const host = SOCIAL_HOSTS[network];
+  return u.hostname === host || u.hostname.endsWith('.' + host);
+}
+function validHttpsUrl(value) {
+  if (value === '') return true;
+  try { return new URL(value).protocol === 'https:'; } catch { return false; }
+}
+
+// --- Caps: defaults + hard ceilings (design section 5) ---
+const CAP_DEFS = {
+  'caps.max_video_mb': { def: 50, max: 100 },
+  'caps.uploads_per_day': { def: 20, max: 200 },
+  'caps.uploads_per_ip_day': { def: 2, max: 10 },
+  'caps.pending_cap_mb': { def: 2048, max: 2560 },
+  'caps.approved_cap_mb': { def: 7168, max: 7168 },
+  'caps.tickets_per_ip_day': { def: 3, max: 10 },
+  'caps.tickets_per_day': { def: 100, max: 300 },
+  'caps.ticket_status_per_ip_hour': { def: 10, max: 30 },
+  'caps.media_daily_mb': { def: 800, max: 1000 },
+  'caps.media_daily_reads': { def: 2000, max: 2400 },
+};
+const MB = 1024 * 1024;
+function validateCaps(caps) {
+  for (const [key, def] of Object.entries(CAP_DEFS)) {
+    const v = caps[key];
+    if (!Number.isFinite(v) || v <= 0 || v > def.max) return `${key} must be between 1 and ${def.max}.`;
+  }
+  if (caps['caps.pending_cap_mb'] + caps['caps.approved_cap_mb'] > 9728) {
+    return 'Pending + approved storage cannot exceed 9.5 GB.';
+  }
+  return null;
+}
+const TOURNAMENT_PRESET = {
+  'caps.max_video_mb': 100,
+  'caps.uploads_per_day': 100,
+  'caps.uploads_per_ip_day': 5,
+  'caps.pending_cap_mb': 2560,
+  'caps.approved_cap_mb': 7168,
+};
+const NORMAL_PRESET = Object.fromEntries(Object.entries(CAP_DEFS).map(([k, d]) => [k, d.def]));
+
+// --- Range parsing for the media route ---
+// Returns {start,end} inclusive, 'invalid', 'ignore' (multi-range / bad syntax), or null (no header).
+function parseRange(header, size) {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m) return 'ignore';
+  const [, a, b] = m;
+  if (a === '' && b === '') return 'ignore';
+  if (a === '') {
+    const suffix = Number(b);
+    if (suffix <= 0) return 'invalid';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(a);
+  if (start >= size) return 'invalid';
+  const end = b === '' ? size - 1 : Math.min(Number(b), size - 1);
+  if (end < start) return 'invalid';
+  return { start, end };
+}
+
+const CHUNK_SIZE = 4 * 1024 * 1024;
+function chunksForRange(start, end) {
+  const first = Math.floor(start / CHUNK_SIZE);
+  const last = Math.floor(end / CHUNK_SIZE);
+  const out = [];
+  for (let i = first; i <= last; i++) out.push(i);
+  return out;
+}
+
+// video_date: YYYY-MM-DD, not more than 1 day in the future (Asia/Riyadh today + 1)
+function validVideoDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s) return false;
+  const riyadhToday = new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(0, 10);
+  const limit = new Date(new Date(riyadhToday + 'T00:00:00Z').getTime() + 86400000).toISOString().slice(0, 10);
+  return s <= limit;
+}
+const riyadhToday = () => new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(0, 10);
+
+const cleanStr = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+// Spotlight uploads: JPG image (max 5 MB) or video (same types/cap as videos).
+const SPOTLIGHT_IMAGE_MAX_MB = 5;
+function jpegMagicOk(first16) {
+  return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
+}
+
+// ===== b2.js =====
+// Minimal SigV4 signer + Backblaze B2 S3-compatible client.
+// No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
+let cachedKey = null; // {date, secret, keyBytes}
+
+async function signingKey(secret, date, region) {
+  if (cachedKey && cachedKey.date === date && cachedKey.secret === secret && cachedKey.region === region) {
+    return cachedKey.keyBytes;
+  }
+  let k = await hmacBytes(enc.encode('AWS4' + secret), date);
+  k = await hmacBytes(k, region);
+  k = await hmacBytes(k, 's3');
+  k = await hmacBytes(k, 'aws4_request');
+  cachedKey = { date, secret, region, keyBytes: k };
+  return k;
+}
+
+const amzDate = (d = new Date()) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+const uriEncode = (s, encodeSlash = true) =>
+  encodeURIComponent(s).replace(/[!*'()]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+    .replace(/%2F/g, encodeSlash ? '%2F' : '/');
+
+// env: B2_ENDPOINT (e.g. s3.eu-central-003.backblazeb2.com), B2_REGION (eu-central-003),
+//      B2_BUCKET, B2_KEY_ID, B2_APPLICATION_KEY (secrets, set outside chat)
+function b2Config(env) {
+  return {
+    endpoint: env.B2_ENDPOINT,
+    region: env.B2_REGION,
+    bucket: env.B2_BUCKET,
+    keyId: env.B2_KEY_ID,
+    secret: env.B2_APPLICATION_KEY,
+  };
+}
+const b2Host = (cfg) => `${cfg.bucket}.${cfg.endpoint}`;
+const b2Url = (cfg, key) => `https://${b2Host(cfg)}/${uriEncode(key, false)}`;
+
+// Presigned URL. signedHeaders: extra headers the client MUST send exactly
+// (content-type / content-length for uploads, so size/type cannot be swapped).
+async function presign(cfg, method, key, expiresSec, signedHeaders = {}) {
+  const now = new Date();
+  const date = amzDate(now).slice(0, 8);
+  const stamp = amzDate(now);
+  const scope = `${date}/${cfg.region}/s3/aws4_request`;
+  const headers = { host: b2Host(cfg), ...signedHeaders };
+  const signedNames = Object.keys(headers).map((h) => h.toLowerCase()).sort();
+  const canonicalHeaders = signedNames.map((h) => `${h}:${String(headers[h] ?? headers[Object.keys(headers).find((k) => k.toLowerCase() === h)]).trim()}\n`).join('');
+  const query = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${cfg.keyId}/${scope}`,
+    'X-Amz-Date': stamp,
+    'X-Amz-Expires': String(expiresSec),
+    'X-Amz-SignedHeaders': signedNames.join(';'),
+  });
+  const canonicalQuery = [...query.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${uriEncode(k)}=${uriEncode(v)}`).join('&');
+  const canonicalRequest = [method, '/' + uriEncode(key, false), canonicalQuery, canonicalHeaders, signedNames.join(';'), 'UNSIGNED-PAYLOAD'].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', stamp, scope, await sha256Hex(canonicalRequest)].join('\n');
+  const keyBytes = await signingKey(cfg.secret, date, cfg.region);
+  const signature = hex(await hmacBytes(keyBytes, stringToSign));
+  return `${b2Url(cfg, key)}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+// Server-side signed request (HEAD / GET range / copy / delete).
+async function b2Request(cfg, method, key, { headers = {}, query = '' } = {}) {
+  const now = new Date();
+  const date = amzDate(now).slice(0, 8);
+  const stamp = amzDate(now);
+  const scope = `${date}/${cfg.region}/s3/aws4_request`;
+  const allHeaders = { host: b2Host(cfg), 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'x-amz-date': stamp, ...headers };
+  const signedNames = Object.keys(allHeaders).map((h) => h.toLowerCase()).sort();
+  const lower = Object.fromEntries(Object.entries(allHeaders).map(([k, v]) => [k.toLowerCase(), v]));
+  const canonicalHeaders = signedNames.map((h) => `${h}:${String(lower[h]).trim()}\n`).join('');
+  const canonicalRequest = [method, '/' + uriEncode(key, false), query, canonicalHeaders, signedNames.join(';'), 'UNSIGNED-PAYLOAD'].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', stamp, scope, await sha256Hex(canonicalRequest)].join('\n');
+  const keyBytes = await signingKey(cfg.secret, date, cfg.region);
+  const signature = hex(await hmacBytes(keyBytes, stringToSign));
+  const authorization = `AWS4-HMAC-SHA256 Credential=${cfg.keyId}/${scope}, SignedHeaders=${signedNames.join(';')}, Signature=${signature}`;
+  const url = b2Url(cfg, key) + (query ? '?' + query : '');
+  return fetch(url, { method, headers: { ...allHeaders, authorization } });
+}
+
+async function b2Head(cfg, key) {
+  const res = await b2Request(cfg, 'HEAD', key);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`B2 HEAD ${key} failed: ${res.status}`);
+  return {
+    size: Number(res.headers.get('content-length')),
+    contentType: res.headers.get('content-type'),
+    etag: (res.headers.get('etag') || '').replace(/"/g, ''),
+  };
+}
+
+async function b2GetRange(cfg, key, start, end) {
+  const res = await b2Request(cfg, 'GET', key, { headers: { range: `bytes=${start}-${end}` } });
+  if (!res.ok && res.status !== 206) throw new Error(`B2 GET ${key} failed: ${res.status}`);
+  return res;
+}
+
+async function b2Copy(cfg, fromKey, toKey) {
+  const res = await b2Request(cfg, 'PUT', toKey, {
+    headers: { 'x-amz-copy-source': `/${cfg.bucket}/${uriEncode(fromKey, false)}` },
+  });
+  const text = await res.text();
+  // S3 copy can return 200 with an embedded <Error>; check both.
+  if (!res.ok || text.includes('<Error>')) throw new Error(`B2 copy ${fromKey} -> ${toKey} failed: ${res.status}`);
+  const etagMatch = /<ETag>"?([^"<]+)"?<\/ETag>/.exec(text);
+  return { etag: etagMatch ? etagMatch[1] : null };
+}
+
+async function b2Delete(cfg, key) {
+  const res = await b2Request(cfg, 'DELETE', key);
+  if (!res.ok && res.status !== 404) throw new Error(`B2 DELETE ${key} failed: ${res.status}`);
+  // S3 delete without versionId hides the object; lifecycle permanently
+  // deletes hidden versions within 1 day (design 9.5).
+}
+
+// ===== auth.js =====
+// Admin password (PBKDF2 + pepper) and signed session cookie. Design section 4 + 7.1.
+
+// Stored hash format (Worker secret ADMIN_PASSWORD_HASH, created by
+// scripts/hash-password.mjs, never in code/D1/frontend):
+//   pbkdf2-sha256$<iterations>$<salt_b64url>$<hash_b64url>
+// The value fed to PBKDF2 is HMAC-SHA256(pepper, password); pepper is the
+// separate Worker secret ADMIN_PEPPER.
+async function verifyPassword(env, password) {
+  const stored = env.ADMIN_PASSWORD_HASH || '';
+  const parts = stored.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2-sha256') return false;
+  const iterations = Number(parts[1]);
+  if (!iterations || iterations > 100000) return false;
+  const salt = b64urlDecode(parts[2]);
+  const peppered = await hmacHex(env.ADMIN_PEPPER || '', password);
+  const key = await crypto.subtle.importKey('raw', enc.encode(peppered), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return timingSafeEqual(b64url(bits), parts[3]);
+}
+
+async function makeSession(env, sessionVersion) {
+  const payload = b64url(enc.encode(JSON.stringify({
+    sub: 'admin', iat: nowSec(), exp: nowSec() + 7 * 86400, ver: sessionVersion,
+  })));
+  const sig = await hmacHex(env.SESSION_SECRET, payload);
+  return `${payload}.${sig}`;
+}
+
+async function readSession(env, token, currentVersion) {
+  if (!token || !token.includes('.')) return null;
+  const [payload, sig] = token.split('.');
+  const expected = await hmacHex(env.SESSION_SECRET, payload);
+  if (!timingSafeEqual(sig, expected)) return null;
+  let data;
+  try { data = JSON.parse(new TextDecoder().decode(b64urlDecode(payload))); } catch { return null; }
+  if (data.sub !== 'admin' || data.exp < nowSec() || data.ver !== currentVersion) return null;
+  return data;
+}
+
+function parseCookies(request) {
+  const out = {};
+  for (const part of (request.headers.get('cookie') || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+const sessionCookie = (token) =>
+  `jdc_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
+const csrfCookie = (token) =>
+  `jdc_csrf=${token}; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
+const clearCookies = [
+  'jdc_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0',
+  'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
+];
+
+// ===== index.js =====
+// JDC website Worker: trusted backend (final B2 design).
+// Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
+// Players have no login; the only login is the single admin, server-side.
+// Visitors never receive pending-video or ticket data.
+const NO_STORE = { 'cache-control': 'no-store' };
+const MSG = {
+  dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
+  ipUpload: "You have reached today's upload limit. Please try again tomorrow.",
+  storageFull: 'Video storage is currently full. Please try again later.',
+  wrongType: 'Only MP4, WebM or MOV videos are allowed.',
+  uploadsClosed: 'Video uploads are currently closed.',
+  ticketLimit: "Today's support limit has been reached. Please try again tomorrow.",
+  supportClosed: 'Support is currently closed.',
+  mediaBudget: 'Videos are temporarily unavailable. Please try again tomorrow.',
+};
+
+// ---------- settings ----------
+async function loadSettings(env) {
+  const { results } = await env.DB.prepare('SELECT key, value_json, is_public FROM site_settings').all();
+  const map = {};
+  for (const r of results) { try { map[r.key] = JSON.parse(r.value_json); } catch { map[r.key] = null; } }
+  return map;
+}
+const menuOf = (s) => ({
+  home: s['menu.home'] !== false,
+  videos: s['menu.videos'] !== false,
+  support: s['menu.support'] !== false,
+});
+function capsOf(s) {
+  const caps = {};
+  for (const [k, d] of Object.entries(CAP_DEFS)) {
+    const v = Number(s[k]);
+    caps[k] = Number.isFinite(v) && v > 0 ? Math.min(v, d.max) : d.def;
+  }
+  return caps;
+}
+async function setSetting(env, key, value, isPublic) {
+  await env.DB.prepare(
+    `INSERT INTO site_settings (key, value_json, is_public, updated_at) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(key) DO UPDATE SET value_json = ?2, updated_at = ?4`,
+  ).bind(key, JSON.stringify(value), isPublic ? 1 : 0, nowSec()).run();
+}
+async function bumpSettingsVersion(env, s) {
+  await setSetting(env, 'settings_version', (Number(s['settings_version']) || 1) + 1, true);
+}
+
+// ---------- counters (atomic conditional reservations, design 8.4) ----------
+async function reserveCounter(env, day, kind, scope, cap, amount = 1) {
+  if (amount > cap) return false;
+  const row = await env.DB.prepare(
+    `INSERT INTO usage_counters (day, kind, scope, count) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(day, kind, scope) DO UPDATE SET count = count + ?4 WHERE count + ?4 <= ?5
+     RETURNING count`,
+  ).bind(day, kind, scope, amount, cap).first();
+  return !!row;
+}
+async function releaseCounter(env, day, kind, scope, amount = 1) {
+  await env.DB.prepare(
+    'UPDATE usage_counters SET count = MAX(0, count - ?4) WHERE day = ?1 AND kind = ?2 AND scope = ?3',
+  ).bind(day, kind, scope, amount).run();
+}
+async function counterValue(env, day, kind, scope) {
+  const row = await env.DB.prepare(
+    'SELECT count FROM usage_counters WHERE day = ?1 AND kind = ?2 AND scope = ?3',
+  ).bind(day, kind, scope).first();
+  return row ? row.count : 0;
+}
+
+async function activity(env, action, targetType = null, targetId = null, before = null, after = null, detail = null) {
+  await env.DB.prepare(
+    `INSERT INTO admin_activity (id, action, target_type, target_id, before_status, after_status, detail_json, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+  ).bind(uuid(), action, targetType, targetId, before, after, detail ? JSON.stringify(detail) : null, nowSec()).run();
+}
+
+// ---------- request helpers ----------
+async function bodyJson(request) {
+  try { return await request.json(); } catch { return {}; }
+}
+function clientIp(request) {
+  return request.headers.get('cf-connecting-ip')
+    || (request.headers.get('x-forwarded-for') || '').split(',')[0].trim()
+    || 'unknown';
+}
+const ipScope = (env, request) => hmacHex(env.IP_HASH_SALT || '', clientIp(request));
+
+async function verifyTurnstile(env, request, token, action) {
+  // Local development only: TURNSTILE_DISABLED=1 must never be set in production
+  // (test-gate checklist). With a secret configured, verification always runs.
+  if (env.TURNSTILE_DISABLED === '1' && !env.TURNSTILE_SECRET) return true;
+  if (!env.TURNSTILE_SECRET || !token) return false;
+  const form = new FormData();
+  form.append('secret', env.TURNSTILE_SECRET);
+  form.append('response', token);
+  form.append('remoteip', clientIp(request));
+  const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+  const data = await res.json().catch(() => ({}));
+  if (!data.success) return false;
+  if (action && data.action && data.action !== action) return false;
+  if (env.TURNSTILE_HOSTNAME && data.hostname && data.hostname !== env.TURNSTILE_HOSTNAME) return false;
+  return true;
+}
+
+// ---------- opportunistic orphan cleanup (bounded, no schedule) ----------
+async function cleanupExpiredUploads(env, limit = 5) {
+  const cfg = b2Config(env);
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM videos WHERE status = 'uploading' AND upload_expires_at < ?1 LIMIT ?2",
+  ).bind(nowSec(), limit).all();
+  let removed = 0;
+  for (const v of results) {
+    const del = await env.DB.prepare(
+      "DELETE FROM videos WHERE id = ?1 AND status = 'uploading' RETURNING size_bytes",
+    ).bind(v.id).first();
+    if (!del) continue;
+    await env.DB.prepare(
+      'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+    ).bind(del.size_bytes).run();
+    if (v.incomplete_key) { try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ } }
+    removed++;
+  }
+  return removed;
+}
+
+// ---------- public ----------
+async function publicMenu(env) {
+  const s = await loadSettings(env);
+  return json({ menu: menuOf(s), settings_version: Number(s['settings_version']) || 1 }, 200, NO_STORE);
+}
+
+async function publicBootstrap(env, request) {
+  const s = await loadSettings(env);
+  const menu = menuOf(s);
+  const now = nowSec();
+  const { results: anns } = await env.DB.prepare(
+    `SELECT id, title, body FROM announcements
+     WHERE is_active = 1 AND (starts_at IS NULL OR starts_at <= ?1) AND (ends_at IS NULL OR ends_at >= ?1)
+     ORDER BY sort_order ASC, created_at DESC LIMIT 20`,
+  ).bind(now).all();
+  let spotlightVideo = null;
+  if (menu.videos && s['spotlight.video_id']) {
+    const v = await env.DB.prepare(
+      "SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE id = ?1 AND status = 'approved'",
+    ).bind(s['spotlight.video_id']).first();
+    if (v) spotlightVideo = { ...v, url: `/media/${v.id}` };
+  }
+  const payload = {
+    site: {
+      title: s['site.title'] || '410 JUTTDONTCARE',
+      tagline: s['site.tagline'] || 'Official Ludo Star Club',
+      club_code: s['site.club_code'] || '',
+    },
+    social: {
+      facebook: s['social.facebook'] || '',
+      instagram: s['social.instagram'] || '',
+      snapchat: s['social.snapchat'] || '',
+    },
+    announcements: anns,
+    spotlight: menu.home ? {
+      name: s['spotlight.name'] || '',
+      description: s['spotlight.description'] || '',
+      image_url: s['spotlight.file_key'] ? '' : (s['spotlight.image_url'] || ''),
+      media: s['spotlight.file_key']
+        ? { kind: s['spotlight.file_kind'] || 'image', url: '/spotlight-media' } : null,
+      video: s['spotlight.file_key'] ? null : spotlightVideo,
+    } : { name: '', description: '', image_url: '', media: null, video: null },
+    support_categories: Array.isArray(s['support.categories']) ? s['support.categories'] : [],
+    turnstile_site_key: env.TURNSTILE_SITE_KEY || '',
+    upload_limits: { max_video_mb: capsOf(s)['caps.max_video_mb'] },
+  };
+  const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
+  if (request.headers.get('if-none-match') === etag) {
+    return new Response(null, { status: 304, headers: { etag, 'cache-control': 'public, max-age=60' } });
+  }
+  return json(payload, 200, { 'cache-control': 'public, max-age=60', etag });
+}
+
+async function publicVideos(env, url) {
+  const s = await loadSettings(env);
+  if (!menuOf(s).videos) return err(403, 'videos_closed', MSG.uploadsClosed);
+  const date = url.searchParams.get('date');
+  let cursor = null;
+  try { cursor = url.searchParams.get('cursor') ? JSON.parse(atob(url.searchParams.get('cursor'))) : null; } catch { /* ignore */ }
+  let sql = `SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE status = 'approved'`;
+  const binds = [];
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) { sql += ' AND video_date = ?'; binds.push(date); }
+  if (cursor) {
+    sql += ' AND (video_date < ? OR (video_date = ? AND created_at < ?) OR (video_date = ? AND created_at = ? AND id < ?))';
+    binds.push(cursor.d, cursor.d, cursor.c, cursor.d, cursor.c, cursor.i);
+  }
+  sql += ' ORDER BY video_date DESC, created_at DESC, id DESC LIMIT 21';
+  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  const page = results.slice(0, 20).map((v) => ({ ...v, url: `/media/${v.id}` }));
+  const last = results[19];
+  const nextCursor = results.length > 20 && last
+    ? btoa(JSON.stringify({ d: last.video_date, c: last.created_at, i: last.id })) : null;
+  return json({ videos: page, next_cursor: nextCursor }, 200, { 'cache-control': 'public, max-age=60' });
+}
+
+async function publicVideo(env, id) {
+  const s = await loadSettings(env);
+  if (!menuOf(s).videos) return err(403, 'videos_closed', MSG.uploadsClosed);
+  const v = await env.DB.prepare(
+    "SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE id = ?1 AND status = 'approved'",
+  ).bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  return json({ video: { ...v, url: `/media/${v.id}` } }, 200, { 'cache-control': 'public, max-age=60' });
+}
+
+// ---------- uploads (no login) ----------
+const completeTokenHash = (env, token) => hmacHex(env.COMPLETE_TOKEN_PEPPER || env.TICKET_PEPPER || '', token);
+
+async function uploadStart(env, request) {
+  const s = await loadSettings(env);
+  if (!menuOf(s).videos) return err(403, 'videos_closed', MSG.uploadsClosed);
+  const body = await bodyJson(request);
+  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'upload'))) {
+    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
+  }
+  const caps = capsOf(s);
+  const title = cleanStr(body.title, 80);
+  const ludoUsername = cleanStr(body.ludo_username, 32) || null;
+  const videoDate = cleanStr(body.video_date, 10);
+  const contentType = cleanStr(body.content_type, 60);
+  const size = Number(body.size_bytes);
+  if (!title) return err(400, 'invalid_title', 'Please enter a video title.');
+  if (!validVideoDate(videoDate)) return err(400, 'invalid_date', 'Please choose a valid video date.');
+  if (!VIDEO_TYPES[contentType]) return err(415, 'wrong_type', MSG.wrongType);
+  if (!Number.isInteger(size) || size <= 0) return err(400, 'invalid_size', 'Invalid video file.');
+  if (size > caps['caps.max_video_mb'] * MB) {
+    return err(413, 'too_large', `This video is too large. Maximum size is ${caps['caps.max_video_mb']} MB.`);
+  }
+  try { await cleanupExpiredUploads(env, 5); } catch { /* bounded best effort */ }
+
+  const day = utcDay();
+  const scope = await ipScope(env, request);
+  // 1) storage reservation (atomic)
+  const reserved = await env.DB.prepare(
+    `UPDATE storage_totals SET pending_reserved_bytes = pending_reserved_bytes + ?1
+     WHERE id = 1 AND pending_reserved_bytes + ?1 <= ?2 RETURNING pending_reserved_bytes`,
+  ).bind(size, caps['caps.pending_cap_mb'] * MB).first();
+  if (!reserved) return err(503, 'storage_full', MSG.storageFull);
+  const rollbackStorage = () => env.DB.prepare(
+    'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+  ).bind(size).run();
+  // 2) daily global, 3) per-IP (atomic, compensating on failure)
+  if (!(await reserveCounter(env, day, 'uploads_started', 'global', caps['caps.uploads_per_day']))) {
+    await rollbackStorage();
+    return err(503, 'daily_limit', MSG.dailyUpload);
+  }
+  if (!(await reserveCounter(env, day, 'uploads_started', scope, caps['caps.uploads_per_ip_day']))) {
+    await releaseCounter(env, day, 'uploads_started', 'global');
+    await rollbackStorage();
+    return err(503, 'ip_limit', MSG.ipUpload);
+  }
+  // 4) uploading row
+  const id = uuid();
+  const ext = VIDEO_TYPES[contentType];
+  const incompleteKey = `incomplete/${id}.${ext}`;
+  const completeToken = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  try {
+    await env.DB.prepare(
+      `INSERT INTO videos (id, status, title, ludo_username, video_date, content_type, size_bytes,
+         incomplete_key, complete_token_hash, upload_expires_at, created_at, updated_at)
+       VALUES (?1, 'uploading', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)`,
+    ).bind(id, title, ludoUsername, videoDate, contentType, size, incompleteKey,
+      await completeTokenHash(env, completeToken), nowSec() + 3600, nowSec()).run();
+  } catch (e) {
+    await releaseCounter(env, day, 'uploads_started', scope);
+    await releaseCounter(env, day, 'uploads_started', 'global');
+    await rollbackStorage();
+    throw e;
+  }
+  const uploadUrl = await presign(b2Config(env), 'PUT', incompleteKey, 600, {
+    'content-type': contentType, 'content-length': String(size),
+  });
+  return json({ video_id: id, upload_url: uploadUrl, complete_token: completeToken, expires_in: 600 }, 201, NO_STORE);
+}
+
+async function loadUpload(env, id, token) {
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return null;
+  if (!token || !timingSafeEqual(await completeTokenHash(env, token), v.complete_token_hash || '')) return null;
+  return v;
+}
+
+async function uploadComplete(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await loadUpload(env, id, body.complete_token);
+  if (!v) return err(404, 'not_found', 'Upload not found.');
+  if (v.status !== 'uploading') return json({ video_id: id, status: v.status }, 200, NO_STORE); // idempotent
+  const cfg = b2Config(env);
+  const head = await b2Head(cfg, v.incomplete_key);
+  const fail = async (message) => {
+    try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ }
+    const del = await env.DB.prepare(
+      "DELETE FROM videos WHERE id = ?1 AND status = 'uploading' RETURNING size_bytes",
+    ).bind(id).first();
+    if (del) {
+      await env.DB.prepare(
+        'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+      ).bind(del.size_bytes).run();
+    }
+    return err(400, 'verification_failed', message);
+  };
+  if (!head) return fail('Upload was not received. Please try again.');
+  if (head.size !== v.size_bytes) return fail('Uploaded file size does not match. Please try again.');
+  if (head.contentType && head.contentType !== v.content_type) return fail(MSG.wrongType);
+  // Magic bytes: first 16 bytes only, never the whole file.
+  const rangeRes = await b2GetRange(cfg, v.incomplete_key, 0, 15);
+  const first16 = new Uint8Array(await rangeRes.arrayBuffer());
+  if (!magicOk(v.content_type, first16)) return fail(MSG.wrongType);
+
+  const ext = VIDEO_TYPES[v.content_type];
+  const pendingKey = `pending/${id}.${ext}`;
+  await b2Copy(cfg, v.incomplete_key, pendingKey);
+  const pendingHead = await b2Head(cfg, pendingKey);
+  const claimed = await env.DB.prepare(
+    `UPDATE videos SET status = 'pending', pending_key = ?2, pending_etag = ?3, updated_at = ?4
+     WHERE id = ?1 AND status = 'uploading' RETURNING id`,
+  ).bind(id, pendingKey, pendingHead ? pendingHead.etag : head.etag, nowSec()).first();
+  try { await b2Delete(cfg, v.incomplete_key); } catch { /* lifecycle backstop */ }
+  return json({ video_id: id, status: claimed ? 'pending' : 'pending' }, 200, NO_STORE);
+}
+
+async function uploadCancel(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await loadUpload(env, id, body.complete_token);
+  if (!v) return err(404, 'not_found', 'Upload not found.');
+  if (v.status === 'uploading') {
+    const del = await env.DB.prepare(
+      "DELETE FROM videos WHERE id = ?1 AND status = 'uploading' RETURNING size_bytes",
+    ).bind(id).first();
+    if (del) {
+      await env.DB.prepare(
+        'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+      ).bind(del.size_bytes).run();
+      try { await b2Delete(b2Config(env), v.incomplete_key); } catch { /* lifecycle backstop */ }
+    }
+  }
+  // Already completed/reviewed uploads cannot be cancelled; report real status.
+  return json({ video_id: id, status: v.status === 'uploading' ? 'cancelled' : v.status }, 200, NO_STORE);
+}
+
+async function uploadRefreshUrl(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await loadUpload(env, id, body.complete_token);
+  if (!v || v.status !== 'uploading') return err(404, 'not_found', 'Upload not found.');
+  if (v.refresh_count >= 3) return err(429, 'refresh_limit', 'Upload failed. Please check your connection and try again. Large videos may need Wi-Fi.');
+  await env.DB.prepare(
+    'UPDATE videos SET refresh_count = refresh_count + 1, upload_expires_at = ?2 WHERE id = ?1',
+  ).bind(id, nowSec() + 3600).run();
+  const uploadUrl = await presign(b2Config(env), 'PUT', v.incomplete_key, 600, {
+    'content-type': v.content_type, 'content-length': String(v.size_bytes),
+  });
+  return json({ video_id: id, upload_url: uploadUrl, expires_in: 600 }, 200, NO_STORE);
+}
+
+// ---------- tickets ----------
+async function createTicket(env, request, source) {
+  const s = await loadSettings(env);
+  if (!menuOf(s).support) return err(403, 'support_closed', MSG.supportClosed);
+  const body = await bodyJson(request);
+  if (!(await verifyTurnstile(env, request, body.turnstile_token, source === 'portal' ? 'support-us' : 'ticket'))) {
+    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
+  }
+  const caps = capsOf(s);
+  const name = cleanStr(body.name, 60);
+  const question = cleanStr(source === 'portal' ? body.message : body.question, 2000);
+  const ludoStarId = source === 'portal' ? null : (cleanStr(body.ludo_star_id, 60) || null);
+  let category = null;
+  if (source === 'support') {
+    category = cleanStr(body.category, 60);
+    const allowed = Array.isArray(s['support.categories']) ? s['support.categories'] : [];
+    if (!allowed.includes(category)) return err(400, 'invalid_category', 'Please choose a valid category.');
+  }
+  if (!name) return err(400, 'invalid_name', 'Please enter your name.');
+  if (!question) return err(400, 'invalid_question', source === 'portal' ? 'Please enter your message.' : 'Please enter your question.');
+
+  const day = utcDay();
+  const scope = await ipScope(env, request);
+  if (!(await reserveCounter(env, day, 'tickets_created', 'global', caps['caps.tickets_per_day']))) {
+    return err(503, 'ticket_limit', MSG.ticketLimit);
+  }
+  if (!(await reserveCounter(env, day, 'tickets_created', scope, caps['caps.tickets_per_ip_day']))) {
+    await releaseCounter(env, day, 'tickets_created', 'global');
+    return err(503, 'ticket_limit', MSG.ticketLimit);
+  }
+  const code = makeTicketCode();
+  const id = uuid();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO support_tickets (id, code_hash, source, name, ludo_star_id, category, question, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?8)`,
+    ).bind(id, await hmacHex(env.TICKET_PEPPER || '', code), source, name, ludoStarId, category, question, nowSec()).run();
+  } catch (e) {
+    await releaseCounter(env, day, 'tickets_created', scope);
+    await releaseCounter(env, day, 'tickets_created', 'global');
+    throw e;
+  }
+  return json({ ticket_code: code, status: 'open' }, 201, NO_STORE);
+}
+
+async function ticketStatus(env, request, url) {
+  const s = await loadSettings(env);
+  const caps = capsOf(s);
+  const hourWindow = `${utcDay()}:${Math.floor(nowSec() / 3600)}`;
+  const scope = await ipScope(env, request);
+  if (!(await reserveCounter(env, hourWindow, 'ticket_status_checks', scope, caps['caps.ticket_status_per_ip_hour']))) {
+    return err(429, 'rate_limited', 'Too many checks. Please try again later.');
+  }
+  const code = normalizeTicketCode(url.searchParams.get('code') || '');
+  if (!code) return err(404, 'not_found', 'Ticket not found.');
+  const t = await env.DB.prepare(
+    'SELECT id, status, created_at, updated_at FROM support_tickets WHERE code_hash = ?1',
+  ).bind(await hmacHex(env.TICKET_PEPPER || '', code)).first();
+  if (!t) return err(404, 'not_found', 'Ticket not found.');
+  const { results: replies } = await env.DB.prepare(
+    'SELECT sender, body, created_at, updated_at FROM ticket_replies WHERE ticket_id = ?1 ORDER BY created_at ASC',
+  ).bind(t.id).all();
+  return json({ status: t.status, created_at: t.created_at, updated_at: t.updated_at, replies }, 200, NO_STORE);
+}
+
+async function ticketFollowUp(env, request) {
+  const s = await loadSettings(env);
+  const caps = capsOf(s);
+  const body = await bodyJson(request);
+  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'ticket-follow-up'))) {
+    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
+  }
+  const hourWindow = `${utcDay()}:${Math.floor(nowSec() / 3600)}`;
+  const scope = await ipScope(env, request);
+  if (!(await reserveCounter(env, hourWindow, 'ticket_follow_ups', scope, caps['caps.ticket_status_per_ip_hour']))) {
+    return err(429, 'rate_limited', 'Too many messages. Please try again later.');
+  }
+  const code = normalizeTicketCode(body.code || '');
+  const message = cleanStr(body.message, 2000);
+  if (!code) return err(404, 'not_found', 'Ticket not found.');
+  if (!message) return err(400, 'invalid_message', 'Please write your message.');
+  const t = await env.DB.prepare(
+    'SELECT id, status FROM support_tickets WHERE code_hash = ?1',
+  ).bind(await hmacHex(env.TICKET_PEPPER || '', code)).first();
+  if (!t) return err(404, 'not_found', 'Ticket not found.');
+  const count = await env.DB.prepare(
+    'SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1',
+  ).bind(t.id).first();
+  if (count.c >= 20) return err(429, 'reply_limit', 'This ticket already has the maximum number of messages.');
+  await env.DB.prepare(
+    "INSERT INTO ticket_replies (id, ticket_id, sender, body, created_at, updated_at) VALUES (?1, ?2, 'player', ?3, ?4, ?4)",
+  ).bind(uuid(), t.id, message, nowSec()).run();
+  // A player follow-up reopens a done ticket so admin sees it again.
+  await env.DB.prepare(
+    "UPDATE support_tickets SET status = 'open', closed_at = NULL, updated_at = ?2 WHERE id = ?1",
+  ).bind(t.id, nowSec()).run();
+  return json({ ok: true, status: 'open' }, 201, NO_STORE);
+}
+
+// ---------- admin auth ----------
+async function adminLogin(env, request) {
+  const body = await bodyJson(request);
+  if (!(await verifyTurnstile(env, request, body.turnstile_token, 'admin-login'))) {
+    return err(403, 'turnstile_failed', 'Verification failed. Please try again.');
+  }
+  const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
+  const scope = await ipScope(env, request);
+  const failures = await counterValue(env, windowKey, 'login_failures', scope);
+  const globalFailures = await counterValue(env, windowKey, 'login_failures', 'global');
+  if (failures >= 5 || globalFailures >= 50) {
+    return err(429, 'rate_limited', 'Too many failed attempts. Please try again later.');
+  }
+  const ok = typeof body.password === 'string' && (await verifyPassword(env, body.password));
+  if (!ok) {
+    await reserveCounter(env, windowKey, 'login_failures', scope, 1000000);
+    await reserveCounter(env, windowKey, 'login_failures', 'global', 1000000);
+    if (failures === 0) await activity(env, 'login_failed');
+    return err(401, 'invalid_password', 'Incorrect password.');
+  }
+  const s = await loadSettings(env);
+  const version = Number(s['admin.session_version']) || 1;
+  const token = await makeSession(env, version);
+  const csrf = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  await activity(env, 'login_success');
+  const res = json({ ok: true }, 200, NO_STORE);
+  res.headers.append('set-cookie', sessionCookie(token));
+  res.headers.append('set-cookie', csrfCookie(csrf));
+  return res;
+}
+
+async function requireAdmin(env, request, mutation) {
+  const s = await loadSettings(env);
+  const cookies = parseCookies(request);
+  const session = await readSession(env, cookies.jdc_session, Number(s['admin.session_version']) || 1);
+  if (!session) return { error: err(401, 'unauthorized', 'Please log in.') };
+  if (mutation) {
+    const origin = request.headers.get('origin');
+    if (origin) {
+      let originHost = null;
+      try { originHost = new URL(origin).host; } catch { /* reject below */ }
+      if (originHost !== new URL(request.url).host) return { error: err(403, 'bad_origin', 'Request rejected.') };
+    }
+    const csrfHeader = request.headers.get('x-csrf-token') || '';
+    if (!cookies.jdc_csrf || !timingSafeEqual(csrfHeader, cookies.jdc_csrf)) {
+      return { error: err(403, 'csrf_failed', 'Request rejected. Please refresh and try again.') };
+    }
+  }
+  return { settings: s };
+}
+
+// ---------- admin: videos ----------
+async function adminVideos(env, url) {
+  const status = url.searchParams.get('status') || 'pending';
+  if (!['pending', 'approved', 'rejected', 'uploading'].includes(status)) {
+    return err(400, 'invalid_status', 'Invalid status.');
+  }
+  if (status === 'pending') { try { await cleanupExpiredUploads(env, 5); } catch { /* best effort */ } }
+  const { results } = await env.DB.prepare(
+    `SELECT id, status, title, ludo_username, video_date, content_type, size_bytes, reject_reason, created_at, reviewed_at
+     FROM videos WHERE status = ?1 ORDER BY created_at DESC LIMIT 20`,
+  ).bind(status).all();
+  return json({ videos: results }, 200, NO_STORE);
+}
+
+async function adminPreview(env, id) {
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  const key = v.status === 'approved' ? v.approved_key : v.pending_key;
+  if (!key) return err(404, 'not_found', 'Video file not found.');
+  const url = await presign(b2Config(env), 'GET', key, 300);
+  return new Response(null, { status: 302, headers: { location: url, ...NO_STORE } });
+}
+
+async function adminApprove(env, id) {
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  if (v.status === 'approved') return json({ video_id: id, status: 'approved' }, 200, NO_STORE); // idempotent
+  if (v.status !== 'pending') return err(409, 'not_pending', 'This video is not pending.');
+  const s = await loadSettings(env);
+  const caps = capsOf(s);
+  const claimed = await env.DB.prepare(
+    "UPDATE videos SET status = 'approving', updated_at = ?2 WHERE id = ?1 AND status = 'pending' RETURNING id",
+  ).bind(id, nowSec()).first();
+  if (!claimed) return err(409, 'already_reviewed', 'This video was already reviewed.');
+  const moved = await env.DB.prepare(
+    `UPDATE storage_totals
+     SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1), approved_bytes = approved_bytes + ?1
+     WHERE id = 1 AND approved_bytes + ?1 <= ?2 RETURNING approved_bytes`,
+  ).bind(v.size_bytes, caps['caps.approved_cap_mb'] * MB).first();
+  if (!moved) {
+    await env.DB.prepare("UPDATE videos SET status = 'pending', updated_at = ?2 WHERE id = ?1 AND status = 'approving'")
+      .bind(id, nowSec()).run();
+    return err(503, 'approved_storage_full', 'Approved video storage is full. Delete some approved videos first.');
+  }
+  const cfg = b2Config(env);
+  const ext = VIDEO_TYPES[v.content_type];
+  const approvedKey = `approved/${id}.${ext}`;
+  try {
+    await b2Copy(cfg, v.pending_key, approvedKey);
+    const head = await b2Head(cfg, approvedKey);
+    await env.DB.prepare(
+      `UPDATE videos SET status = 'approved', approved_key = ?2, approved_etag = ?3,
+         size_bytes = ?4, reviewed_at = ?5, updated_at = ?5 WHERE id = ?1 AND status = 'approving'`,
+    ).bind(id, approvedKey, head ? head.etag : v.pending_etag, head ? head.size : v.size_bytes, nowSec()).run();
+  } catch (e) {
+    await env.DB.prepare(
+      `UPDATE storage_totals SET pending_reserved_bytes = pending_reserved_bytes + ?1,
+         approved_bytes = MAX(0, approved_bytes - ?1) WHERE id = 1`,
+    ).bind(v.size_bytes).run();
+    await env.DB.prepare("UPDATE videos SET status = 'pending', updated_at = ?2 WHERE id = ?1 AND status = 'approving'")
+      .bind(id, nowSec()).run();
+    throw e;
+  }
+  try { await b2Delete(cfg, v.pending_key); } catch { /* lifecycle backstop */ }
+  await activity(env, 'video_approved', 'video', id, 'pending', 'approved');
+  return json({ video_id: id, status: 'approved' }, 200, NO_STORE);
+}
+
+async function adminReject(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  if (v.status === 'rejected') return json({ video_id: id, status: 'rejected' }, 200, NO_STORE);
+  if (v.status !== 'pending') return err(409, 'not_pending', 'This video is not pending.');
+  const claimed = await env.DB.prepare(
+    `UPDATE videos SET status = 'rejected', reject_reason = ?2, reviewed_at = ?3, updated_at = ?3
+     WHERE id = ?1 AND status = 'pending' RETURNING size_bytes`,
+  ).bind(id, cleanStr(body.reason, 300) || null, nowSec()).first();
+  if (!claimed) return err(409, 'already_reviewed', 'This video was already reviewed.');
+  await env.DB.prepare(
+    'UPDATE storage_totals SET pending_reserved_bytes = MAX(0, pending_reserved_bytes - ?1) WHERE id = 1',
+  ).bind(claimed.size_bytes).run();
+  if (v.pending_key) { try { await b2Delete(b2Config(env), v.pending_key); } catch { /* lifecycle backstop */ } }
+  await activity(env, 'video_rejected', 'video', id, 'pending', 'rejected');
+  return json({ video_id: id, status: 'rejected' }, 200, NO_STORE);
+}
+
+async function adminDeleteVideo(env, id) {
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  if (v.status === 'deleted') return json({ video_id: id, status: 'deleted' }, 200, NO_STORE);
+  if (v.status !== 'approved') return err(409, 'not_approved', 'Only approved videos can be deleted this way. Reject pending videos instead.');
+  const claimed = await env.DB.prepare(
+    `UPDATE videos SET status = 'deleted', reviewed_at = ?2, updated_at = ?2
+     WHERE id = ?1 AND status = 'approved' RETURNING size_bytes`,
+  ).bind(id, nowSec()).first();
+  if (!claimed) return err(409, 'already_reviewed', 'This video was already reviewed.');
+  await env.DB.prepare(
+    'UPDATE storage_totals SET approved_bytes = MAX(0, approved_bytes - ?1) WHERE id = 1',
+  ).bind(claimed.size_bytes).run();
+  if (v.approved_key) { try { await b2Delete(b2Config(env), v.approved_key); } catch { /* lifecycle backstop */ } }
+  await purgeMediaCache(v);
+  await activity(env, 'video_deleted', 'video', id, 'approved', 'deleted');
+  return json({ video_id: id, status: 'deleted' }, 200, NO_STORE);
+}
+
+async function adminEditVideo(env, request, id) {
+  const body = await bodyJson(request);
+  const v = await env.DB.prepare('SELECT * FROM videos WHERE id = ?1').bind(id).first();
+  if (!v) return err(404, 'not_found', 'Video not found.');
+  const title = body.title !== undefined ? cleanStr(body.title, 80) : v.title;
+  const videoDate = body.video_date !== undefined ? cleanStr(body.video_date, 10) : v.video_date;
+  if (!title) return err(400, 'invalid_title', 'Please enter a video title.');
+  if (!validVideoDate(videoDate)) return err(400, 'invalid_date', 'Please choose a valid video date.');
+  await env.DB.prepare('UPDATE videos SET title = ?2, video_date = ?3, updated_at = ?4 WHERE id = ?1')
+    .bind(id, title, videoDate, nowSec()).run();
+  await activity(env, 'video_edited', 'video', id, v.video_date, videoDate);
+  return json({ video_id: id, title, video_date: videoDate }, 200, NO_STORE);
+}
+
+// ---------- admin: tickets / menu / settings / announcements / spotlight ----------
+async function adminTickets(env, url) {
+  const status = url.searchParams.get('status');
+  const source = url.searchParams.get('source');
+  const category = url.searchParams.get('category');
+  let sql = `SELECT id, source, name, ludo_star_id, category, question, status, created_at, updated_at
+             FROM support_tickets WHERE 1 = 1`;
+  const binds = [];
+  if (status === 'open' || status === 'done') { sql += ' AND status = ?'; binds.push(status); }
+  if (source === 'support' || source === 'portal') { sql += ' AND source = ?'; binds.push(source); }
+  if (category) { sql += ' AND category = ?'; binds.push(category); }
+  sql += ' ORDER BY created_at DESC LIMIT 20';
+  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  for (const t of results) {
+    const { results: replies } = await env.DB.prepare(
+      'SELECT id, sender, body, created_at, updated_at FROM ticket_replies WHERE ticket_id = ?1 ORDER BY created_at ASC',
+    ).bind(t.id).all();
+    t.replies = replies;
+  }
+  return json({ tickets: results }, 200, NO_STORE);
+}
+
+async function adminTicketPatch(env, request, id) {
+  const body = await bodyJson(request);
+  if (!['open', 'done'].includes(body.status)) return err(400, 'invalid_status', 'Invalid status.');
+  const t = await env.DB.prepare('SELECT status FROM support_tickets WHERE id = ?1').bind(id).first();
+  if (!t) return err(404, 'not_found', 'Ticket not found.');
+  await env.DB.prepare(
+    'UPDATE support_tickets SET status = ?2, updated_at = ?3, closed_at = ?4 WHERE id = ?1',
+  ).bind(id, body.status, nowSec(), body.status === 'done' ? nowSec() : null).run();
+  await activity(env, 'ticket_status_changed', 'ticket', id, t.status, body.status);
+  return json({ ticket_id: id, status: body.status }, 200, NO_STORE);
+}
+
+async function adminTicketDelete(env, id) {
+  const t = await env.DB.prepare('SELECT status FROM support_tickets WHERE id = ?1').bind(id).first();
+  if (!t) return err(404, 'not_found', 'Ticket not found.');
+  await env.DB.prepare('DELETE FROM ticket_replies WHERE ticket_id = ?1').bind(id).run();
+  await env.DB.prepare('DELETE FROM support_tickets WHERE id = ?1').bind(id).run();
+  await activity(env, 'ticket_deleted', 'ticket', id, t.status, null);
+  return json({ ticket_id: id, deleted: true }, 200, NO_STORE);
+}
+
+
+async function adminTicketReply(env, request, ticketId, replyId) {
+  const t = await env.DB.prepare('SELECT id, status FROM support_tickets WHERE id = ?1').bind(ticketId).first();
+  if (!t) return err(404, 'not_found', 'Ticket not found.');
+  if (request.method === 'DELETE') {
+    const del = await env.DB.prepare(
+      'DELETE FROM ticket_replies WHERE id = ?1 AND ticket_id = ?2 AND sender = \'admin\' RETURNING id',
+    ).bind(replyId, ticketId).first();
+    if (!del) return err(404, 'not_found', 'Reply not found.');
+    await activity(env, 'ticket_reply_deleted', 'ticket', ticketId);
+    return json({ ok: true }, 200, NO_STORE);
+  }
+  const body = await bodyJson(request);
+  const text = cleanStr(body.body, 2000);
+  if (!text) return err(400, 'invalid_reply', 'Please write a reply.');
+  if (request.method === 'POST') {
+    const count = await env.DB.prepare(
+      'SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1',
+    ).bind(ticketId).first();
+    if (count.c >= 20) return err(429, 'reply_limit', 'This ticket already has the maximum number of replies.');
+    const id = uuid();
+    await env.DB.prepare(
+      'INSERT INTO ticket_replies (id, ticket_id, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)',
+    ).bind(id, ticketId, text, nowSec()).run();
+    await env.DB.prepare('UPDATE support_tickets SET updated_at = ?2 WHERE id = ?1').bind(ticketId, nowSec()).run();
+    await activity(env, 'ticket_reply_added', 'ticket', ticketId);
+    return json({ reply_id: id }, 201, NO_STORE);
+  }
+  const updated = await env.DB.prepare(
+    'UPDATE ticket_replies SET body = ?3, updated_at = ?4 WHERE id = ?1 AND ticket_id = ?2 AND sender = \'admin\' RETURNING id',
+  ).bind(replyId, ticketId, text, nowSec()).first();
+  if (!updated) return err(404, 'not_found', 'Reply not found.');
+  await env.DB.prepare('UPDATE support_tickets SET updated_at = ?2 WHERE id = ?1').bind(ticketId, nowSec()).run();
+  await activity(env, 'ticket_reply_edited', 'ticket', ticketId);
+  return json({ reply_id: replyId }, 200, NO_STORE);
+}
+
+async function adminMenu(env, request, settings) {
+  const body = await bodyJson(request);
+  const before = menuOf(settings);
+  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support };
+  await setSetting(env, 'menu.home', after.home, true);
+  await setSetting(env, 'menu.videos', after.videos, true);
+  await setSetting(env, 'menu.support', after.support, true);
+  await bumpSettingsVersion(env, settings);
+  await activity(env, 'menu_toggled', 'menu', null, JSON.stringify(before), JSON.stringify(after));
+  return json({ menu: after }, 200, NO_STORE);
+}
+
+const STRING_SETTINGS = {
+  'site.title': 80, 'site.tagline': 120, 'site.club_code': 30,
+};
+async function adminSettingsGet(env, settings) {
+  const caps = capsOf(settings);
+  return json({
+    settings: {
+      'site.title': settings['site.title'] || '',
+      'site.tagline': settings['site.tagline'] || '',
+      'site.club_code': settings['site.club_code'] || '',
+      'social.facebook': settings['social.facebook'] || '',
+      'social.instagram': settings['social.instagram'] || '',
+      'social.snapchat': settings['social.snapchat'] || '',
+      'support.categories': settings['support.categories'] || [],
+      menu: menuOf(settings),
+      caps,
+    },
+  }, 200, NO_STORE);
+}
+
+async function adminSettingsPut(env, request, settings) {
+  const body = await bodyJson(request);
+  const updates = body.settings || {};
+  // Validate everything before writing anything.
+  const caps = capsOf(settings);
+  for (const [key, value] of Object.entries(updates)) {
+    if (key in STRING_SETTINGS) {
+      if (typeof value !== 'string' || value.length > STRING_SETTINGS[key]) return err(400, 'invalid_setting', `Invalid value for ${key}.`);
+    } else if (key.startsWith('social.')) {
+      const network = key.slice(7);
+      if (!['facebook', 'instagram', 'snapchat'].includes(network) || typeof value !== 'string' || !validSocialUrl(network, value.trim())) {
+        return err(400, 'invalid_social', `${network} link must be an https ${network}.com URL, or empty to hide the icon.`);
+      }
+    } else if (key === 'support.categories') {
+      if (!Array.isArray(value) || value.length === 0 || value.length > 10
+        || value.some((c) => typeof c !== 'string' || !c.trim() || c.length > 60)) {
+        return err(400, 'invalid_categories', 'Categories must be a list of short names.');
+      }
+    } else if (key in CAP_DEFS) {
+      caps[key] = Number(value);
+    } else {
+      return err(400, 'unknown_setting', `Unknown setting: ${key}`);
+    }
+  }
+  const capError = validateCaps(caps);
+  if (capError) return err(400, 'invalid_caps', capError);
+  const changed = [];
+  for (const [key, value] of Object.entries(updates)) {
+    const isPublic = !key.startsWith('caps.');
+    await setSetting(env, key, key.startsWith('social.') ? value.trim() : value, isPublic);
+    changed.push(key);
+  }
+  if (changed.length) {
+    await bumpSettingsVersion(env, settings);
+    await activity(env, 'settings_updated', 'settings', null, null, null, { keys: changed });
+  }
+  return json({ ok: true, changed }, 200, NO_STORE);
+}
+
+async function adminAnnouncements(env, request, id) {
+  if (request.method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM announcements ORDER BY sort_order ASC, created_at DESC LIMIT 50',
+    ).all();
+    return json({ announcements: results }, 200, NO_STORE);
+  }
+  const body = await bodyJson(request);
+  if (request.method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM announcements WHERE id = ?1').bind(id).run();
+    await activity(env, 'announcement_changed', 'announcement', id, null, 'deleted');
+    return json({ ok: true }, 200, NO_STORE);
+  }
+  const title = cleanStr(body.title, 120);
+  const text = cleanStr(body.body, 2000);
+  if (!title || !text) return err(400, 'invalid_announcement', 'Title and text are required.');
+  const isActive = body.is_active === false ? 0 : 1;
+  const sortOrder = Number.isInteger(body.sort_order) ? body.sort_order : 0;
+  if (request.method === 'POST') {
+    const newId = uuid();
+    await env.DB.prepare(
+      `INSERT INTO announcements (id, title, body, is_active, sort_order, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)`,
+    ).bind(newId, title, text, isActive, sortOrder, nowSec()).run();
+    await activity(env, 'announcement_changed', 'announcement', newId, null, 'created');
+    return json({ id: newId }, 201, NO_STORE);
+  }
+  await env.DB.prepare(
+    'UPDATE announcements SET title = ?2, body = ?3, is_active = ?4, sort_order = ?5, updated_at = ?6 WHERE id = ?1',
+  ).bind(id, title, text, isActive, sortOrder, nowSec()).run();
+  await activity(env, 'announcement_changed', 'announcement', id, null, 'updated');
+  return json({ id }, 200, NO_STORE);
+}
+
+async function adminSpotlight(env, request, settings) {
+  const body = await bodyJson(request);
+  const name = cleanStr(body.name, 80);
+  const description = cleanStr(body.description, 500);
+  const imageUrl = cleanStr(body.image_url, 500);
+  const videoId = cleanStr(body.video_id, 60);
+  if (!validHttpsUrl(imageUrl)) return err(400, 'invalid_image', 'Spotlight image must be an https URL, or empty.');
+  if (videoId) {
+    const v = await env.DB.prepare("SELECT id FROM videos WHERE id = ?1 AND status = 'approved'").bind(videoId).first();
+    if (!v) return err(400, 'invalid_spotlight_video', 'Spotlight video must be an approved video.');
+  }
+  await setSetting(env, 'spotlight.name', name, true);
+  await setSetting(env, 'spotlight.description', description, true);
+  await setSetting(env, 'spotlight.image_url', imageUrl, true);
+  await setSetting(env, 'spotlight.video_id', videoId, true);
+  await bumpSettingsVersion(env, settings);
+  await activity(env, 'spotlight_changed', 'spotlight', null, null, null, { has_video: !!videoId });
+  return json({ ok: true }, 200, NO_STORE);
+}
+
+async function adminActivityList(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT id, action, target_type, target_id, before_status, after_status, created_at FROM admin_activity ORDER BY created_at DESC LIMIT 20',
+  ).all();
+  return json({ activity: results }, 200, NO_STORE);
+}
+
+async function adminCleanup(env) {
+  const cfg = b2Config(env);
+  const expiredRemoved = await cleanupExpiredUploads(env, 100);
+  const tombstoneCutoff = nowSec() - 30 * 86400;
+  const tomb = await env.DB.prepare(
+    "DELETE FROM videos WHERE status IN ('rejected','deleted') AND reviewed_at IS NOT NULL AND reviewed_at < ?1 RETURNING id",
+  ).bind(tombstoneCutoff).all();
+  // Reconcile storage totals from actual rows.
+  const sums = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN status IN ('uploading','pending','approving') THEN size_bytes ELSE 0 END), 0) AS pending,
+       COALESCE(SUM(CASE WHEN status = 'approved' THEN size_bytes ELSE 0 END), 0) AS approved
+     FROM videos`,
+  ).first();
+  const cleanupSettings = await loadSettings(env);
+  const spotlightBytes = cleanupSettings['spotlight.file_key']
+    ? (Number(cleanupSettings['spotlight.file_size']) || 0) : 0;
+  await env.DB.prepare(
+    'UPDATE storage_totals SET pending_reserved_bytes = ?1, approved_bytes = ?2, spotlight_bytes = ?3 WHERE id = 1',
+  ).bind(sums.pending, sums.approved, spotlightBytes).run();
+  const counts = { expired_uploads_removed: expiredRemoved, tombstones_removed: tomb.results.length,
+    pending_reserved_bytes: sums.pending, approved_bytes: sums.approved, spotlight_bytes: spotlightBytes };
+  await activity(env, 'cleanup_run', 'cleanup', null, null, null, counts);
+  return json(counts, 200, NO_STORE);
+}
+
+// ---------- media route (chunk cache, design 9.3 + 9.8) ----------
+const cacheKeyFor = (video, chunk) =>
+  new Request(`https://cache.jdc/media/${video.id}/${chunk}/${encodeURIComponent(video.approved_etag || 'noetag')}`);
+
+async function purgeMediaCache(video) {
+  if (typeof caches === 'undefined' || !caches.default) return;
+  const chunks = chunksForRange(0, Math.max(0, video.size_bytes - 1));
+  await Promise.all(chunks.map((c) => caches.default.delete(cacheKeyFor(video, c)).catch(() => false)));
+}
+
+async function getChunk(env, video, chunkIndex, caps) {
+  const start = chunkIndex * CHUNK_SIZE;
+  const end = Math.min(start + CHUNK_SIZE, video.size_bytes) - 1;
+  const cache = (typeof caches !== 'undefined' && caches.default) ? caches.default : null;
+  const keyReq = cacheKeyFor(video, chunkIndex);
+  if (cache) {
+    const hit = await cache.match(keyReq);
+    if (hit) return new Uint8Array(await hit.arrayBuffer());
+  }
+  // Cache miss: daily media budget first (cache hits keep serving after it).
+  const day = utcDay();
+  const chunkBytes = end - start + 1;
+  if (!(await reserveCounter(env, day, 'media_reads', 'global', caps['caps.media_daily_reads']))) return null;
+  if (!(await reserveCounter(env, day, 'media_bytes', 'global', caps['caps.media_daily_mb'] * MB, chunkBytes))) {
+    await releaseCounter(env, day, 'media_reads', 'global');
+    return null;
+  }
+  const res = await b2GetRange(b2Config(env), video.approved_key, start, end);
+  const etag = (res.headers.get('etag') || '').replace(/"/g, '');
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (video.approved_etag && etag && etag !== video.approved_etag) {
+    await activity(env, 'media_etag_mismatch', 'video', video.id);
+    throw new Error('Media ETag mismatch');
+  }
+  if (cache) {
+    await cache.put(keyReq, new Response(bytes, {
+      headers: { 'content-type': video.content_type, 'content-length': String(bytes.length),
+        'cache-control': 'public, max-age=604800, immutable' },
+    })).catch(() => {});
+  }
+  return bytes;
+}
+
+async function mediaRoute(env, request, id) {
+  // D1 approved check before any cache serve: deleted videos 404 immediately.
+  const video = await env.DB.prepare(
+    "SELECT * FROM videos WHERE id = ?1 AND status = 'approved'",
+  ).bind(id).first();
+  if (!video || !video.approved_key) return err(404, 'not_found', 'Video not found.');
+  const s = await loadSettings(env);
+  const caps = capsOf(s);
+  const size = video.size_bytes;
+  const baseHeaders = {
+    'content-type': video.content_type,
+    'accept-ranges': 'bytes',
+    etag: `"${video.approved_etag || video.id}"`,
+    'cache-control': 'public, max-age=31536000, immutable',
+  };
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: { ...baseHeaders, 'content-length': String(size) } });
+  }
+  let range = parseRange(request.headers.get('range'), size);
+  const ifRange = request.headers.get('if-range');
+  if (ifRange && ifRange.replace(/"/g, '') !== (video.approved_etag || '')) range = null;
+  if (range === 'ignore') range = null;
+  if (range === 'invalid') {
+    return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : size - 1;
+  const length = end - start + 1;
+  const headers = { ...baseHeaders, 'content-length': String(length) };
+  if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
+
+  const chunkIndexes = chunksForRange(start, end);
+  // Pre-flight first chunk so a budget-exhausted miss returns the friendly
+  // message instead of a broken stream.
+  let firstChunk;
+  try {
+    firstChunk = await getChunk(env, video, chunkIndexes[0], caps);
+  } catch {
+    return err(502, 'media_error', 'Video is temporarily unavailable. Please try again later.');
+  }
+  if (firstChunk === null) return err(503, 'media_budget', MSG.mediaBudget);
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for (let i = 0; i < chunkIndexes.length; i++) {
+          const chunk = i === 0 ? firstChunk : await getChunk(env, video, chunkIndexes[i], caps);
+          if (chunk === null) { controller.error(new Error('media budget')); return; }
+          const chunkStart = chunkIndexes[i] * CHUNK_SIZE;
+          const sliceStart = Math.max(0, start - chunkStart);
+          const sliceEnd = Math.min(chunk.length, end - chunkStart + 1);
+          controller.enqueue(chunk.subarray(sliceStart, sliceEnd));
+        }
+        controller.close();
+      } catch (e) {
+        controller.error(e);
+      }
+    },
+  });
+  return new Response(stream, { status: range ? 206 : 200, headers });
+}
+
+
+// ---------- spotlight file upload (JPG image or video) ----------
+const SPOTLIGHT_TOTAL_CAP = 9728 * MB; // pending + approved + spotlight <= 9.5 GB
+
+async function spotlightUploadStart(env, request, settings) {
+  const body = await bodyJson(request);
+  const kind = cleanStr(body.kind, 10);
+  const contentType = cleanStr(body.content_type, 60);
+  const size = Number(body.size_bytes);
+  const caps = capsOf(settings);
+  if (kind === 'image') {
+    if (contentType !== 'image/jpeg') return err(415, 'wrong_type', 'Spotlight image must be a JPG file.');
+    if (!Number.isInteger(size) || size <= 0) return err(400, 'invalid_size', 'Invalid image file.');
+    if (size > SPOTLIGHT_IMAGE_MAX_MB * MB) {
+      return err(413, 'too_large', `This image is too large. Maximum size is ${SPOTLIGHT_IMAGE_MAX_MB} MB.`);
+    }
+  } else if (kind === 'video') {
+    if (!VIDEO_TYPES[contentType]) return err(415, 'wrong_type', MSG.wrongType);
+    if (!Number.isInteger(size) || size <= 0) return err(400, 'invalid_size', 'Invalid video file.');
+    if (size > caps['caps.max_video_mb'] * MB) {
+      return err(413, 'too_large', `This video is too large. Maximum size is ${caps['caps.max_video_mb']} MB.`);
+    }
+  } else {
+    return err(400, 'invalid_kind', 'Spotlight upload must be an image or a video.');
+  }
+  // Reserve against the combined free-storage cap (atomic).
+  const reserved = await env.DB.prepare(
+    `UPDATE storage_totals SET spotlight_bytes = spotlight_bytes + ?1
+     WHERE id = 1 AND pending_reserved_bytes + approved_bytes + spotlight_bytes + ?1 <= ?2
+     RETURNING spotlight_bytes`,
+  ).bind(size, SPOTLIGHT_TOTAL_CAP).first();
+  if (!reserved) return err(503, 'storage_full', MSG.storageFull);
+  const ext = kind === 'image' ? 'jpg' : VIDEO_TYPES[contentType];
+  const incomingKey = `spotlight/incoming/${uuid()}.${ext}`;
+  const payload = b64url(new TextEncoder().encode(JSON.stringify({
+    key: incomingKey, kind, content_type: contentType, size, exp: nowSec() + 3600,
+  })));
+  const token = `${payload}.${await hmacHex(env.SESSION_SECRET, payload)}`;
+  const uploadUrl = await presign(b2Config(env), 'PUT', incomingKey, 600, {
+    'content-type': contentType, 'content-length': String(size),
+  });
+  return json({ upload_url: uploadUrl, upload_token: token, expires_in: 600 }, 201, NO_STORE);
+}
+
+async function spotlightUploadComplete(env, request) {
+  const body = await bodyJson(request);
+  const token = typeof body.upload_token === 'string' ? body.upload_token : '';
+  const [payload, sig] = token.split('.');
+  if (!payload || !sig || !timingSafeEqual(sig, await hmacHex(env.SESSION_SECRET, payload))) {
+    return err(400, 'invalid_token', 'Upload session expired. Please try again.');
+  }
+  let data;
+  try { data = JSON.parse(new TextDecoder().decode(b64urlDecode(payload))); } catch {
+    return err(400, 'invalid_token', 'Upload session expired. Please try again.');
+  }
+  if (data.exp < nowSec()) return err(400, 'invalid_token', 'Upload session expired. Please try again.');
+  // One-time token: replaying complete must not release reserved bytes twice.
+  const claimed = await env.DB.prepare(
+    'INSERT OR IGNORE INTO used_upload_tokens (token_hash, created_at) VALUES (?1, ?2) RETURNING token_hash',
+  ).bind(await sha256Hex(token), nowSec()).first();
+  if (!claimed) return err(409, 'token_used', 'This upload was already completed.');
+  const cfg = b2Config(env);
+  const release = () => env.DB.prepare(
+    'UPDATE storage_totals SET spotlight_bytes = MAX(0, spotlight_bytes - ?1) WHERE id = 1',
+  ).bind(data.size).run();
+  const fail = async (message) => {
+    try { await b2Delete(cfg, data.key); } catch { /* lifecycle backstop */ }
+    await release();
+    return err(400, 'verification_failed', message);
+  };
+  const head = await b2Head(cfg, data.key);
+  if (!head) return fail('Upload was not received. Please try again.');
+  if (head.size !== data.size) return fail('Uploaded file size does not match. Please try again.');
+  if (head.contentType && head.contentType !== data.content_type) {
+    return fail(data.kind === 'image' ? 'Spotlight image must be a JPG file.' : MSG.wrongType);
+  }
+  const rangeRes = await b2GetRange(cfg, data.key, 0, 15);
+  const first16 = new Uint8Array(await rangeRes.arrayBuffer());
+  const magic = data.kind === 'image' ? jpegMagicOk(first16) : magicOk(data.content_type, first16);
+  if (!magic) return fail(data.kind === 'image' ? 'Spotlight image must be a JPG file.' : MSG.wrongType);
+
+  const ext = data.kind === 'image' ? 'jpg' : VIDEO_TYPES[data.content_type];
+  const finalKey = `spotlight/current-${uuid()}.${ext}`;
+  await b2Copy(cfg, data.key, finalKey);
+  const finalHead = await b2Head(cfg, finalKey);
+  try { await b2Delete(cfg, data.key); } catch { /* lifecycle backstop */ }
+
+  const settings = await loadSettings(env);
+  const oldKey = settings['spotlight.file_key'] || '';
+  const oldSize = oldKey ? (Number(settings['spotlight.file_size']) || 0) : 0;
+  await setSetting(env, 'spotlight.file_key', finalKey, false);
+  await setSetting(env, 'spotlight.file_kind', data.kind, true);
+  await setSetting(env, 'spotlight.file_size', data.size, false);
+  await setSetting(env, 'spotlight.file_etag', finalHead ? finalHead.etag : head.etag, false);
+  await setSetting(env, 'spotlight.file_content_type', data.content_type, false);
+  await bumpSettingsVersion(env, settings);
+  // Replace: old file deleted and its reserved bytes released, no storage waste.
+  if (oldKey && oldKey !== finalKey) {
+    try { await b2Delete(cfg, oldKey); } catch { /* lifecycle backstop */ }
+    if (oldSize) {
+      await env.DB.prepare(
+        'UPDATE storage_totals SET spotlight_bytes = MAX(0, spotlight_bytes - ?1) WHERE id = 1',
+      ).bind(oldSize).run();
+    }
+  }
+  await activity(env, 'spotlight_changed', 'spotlight', null, oldKey ? 'replaced' : 'none', data.kind,
+    { size_bytes: data.size });
+  return json({ ok: true, kind: data.kind, url: '/spotlight-media' }, 200, NO_STORE);
+}
+
+async function spotlightFileDelete(env) {
+  const settings = await loadSettings(env);
+  const oldKey = settings['spotlight.file_key'] || '';
+  const oldSize = oldKey ? (Number(settings['spotlight.file_size']) || 0) : 0;
+  if (oldKey) {
+    try { await b2Delete(b2Config(env), oldKey); } catch { /* lifecycle backstop */ }
+    await purgeMediaCache({
+      id: 'spotlight', approved_etag: settings['spotlight.file_etag'] || '',
+      size_bytes: oldSize,
+    });
+  }
+  await setSetting(env, 'spotlight.file_key', '', false);
+  await setSetting(env, 'spotlight.file_kind', '', true);
+  await setSetting(env, 'spotlight.file_size', 0, false);
+  await setSetting(env, 'spotlight.file_etag', '', false);
+  await setSetting(env, 'spotlight.file_content_type', '', false);
+  if (oldSize) {
+    await env.DB.prepare(
+      'UPDATE storage_totals SET spotlight_bytes = MAX(0, spotlight_bytes - ?1) WHERE id = 1',
+    ).bind(oldSize).run();
+  }
+  await bumpSettingsVersion(env, settings);
+  await activity(env, 'spotlight_changed', 'spotlight', null, 'file', 'removed');
+  return json({ ok: true }, 200, NO_STORE);
+}
+
+async function spotlightMedia(env, request) {
+  const settings = await loadSettings(env);
+  // Spotlight is part of Home: Home off hides it completely.
+  if (!menuOf(settings).home) return err(404, 'not_found', 'Not found.');
+  const key = settings['spotlight.file_key'] || '';
+  if (!key) return err(404, 'not_found', 'Not found.');
+  const file = {
+    id: 'spotlight',
+    approved_key: key,
+    approved_etag: settings['spotlight.file_etag'] || '',
+    size_bytes: Number(settings['spotlight.file_size']) || 0,
+    content_type: settings['spotlight.file_content_type'] || 'application/octet-stream',
+  };
+  const caps = capsOf(settings);
+  const size = file.size_bytes;
+  const baseHeaders = {
+    'content-type': file.content_type,
+    'accept-ranges': 'bytes',
+    etag: `"${file.approved_etag || 'spotlight'}"`,
+    'cache-control': 'public, max-age=300',
+  };
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: { ...baseHeaders, 'content-length': String(size) } });
+  }
+  let range = parseRange(request.headers.get('range'), size);
+  if (range === 'ignore') range = null;
+  if (range === 'invalid') {
+    return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : size - 1;
+  const headers = { ...baseHeaders, 'content-length': String(end - start + 1) };
+  if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
+  const chunkIndexes = chunksForRange(start, end);
+  let firstChunk;
+  try {
+    firstChunk = await getChunk(env, file, chunkIndexes[0], caps);
+  } catch {
+    return err(502, 'media_error', 'Spotlight is temporarily unavailable. Please try again later.');
+  }
+  if (firstChunk === null) return err(503, 'media_budget', MSG.mediaBudget);
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for (let i = 0; i < chunkIndexes.length; i++) {
+          const chunk = i === 0 ? firstChunk : await getChunk(env, file, chunkIndexes[i], caps);
+          if (chunk === null) { controller.error(new Error('media budget')); return; }
+          const chunkStart = chunkIndexes[i] * CHUNK_SIZE;
+          controller.enqueue(chunk.subarray(
+            Math.max(0, start - chunkStart), Math.min(chunk.length, end - chunkStart + 1)));
+        }
+        controller.close();
+      } catch (e) { controller.error(e); }
+    },
+  });
+  return new Response(stream, { status: range ? 206 : 200, headers });
+}
+
+// ---------- router ----------
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+    try {
+      if (path === '/api/public/bootstrap' && method === 'GET') return await publicBootstrap(env, request);
+      if (path === '/api/public/menu' && method === 'GET') return await publicMenu(env);
+      if (path === '/api/public/videos' && method === 'GET') return await publicVideos(env, url);
+      let m = /^\/api\/public\/videos\/([\w-]+)$/.exec(path);
+      if (m && method === 'GET') return await publicVideo(env, m[1]);
+      if (path === '/api/uploads/start' && method === 'POST') return await uploadStart(env, request);
+      m = /^\/api\/uploads\/([\w-]+)\/(complete|cancel|refresh-url)$/.exec(path);
+      if (m && method === 'POST') {
+        if (m[2] === 'complete') return await uploadComplete(env, request, m[1]);
+        if (m[2] === 'cancel') return await uploadCancel(env, request, m[1]);
+        return await uploadRefreshUrl(env, request, m[1]);
+      }
+      if (path === '/api/tickets' && method === 'POST') return await createTicket(env, request, 'support');
+      if (path === '/api/support-us/tickets' && method === 'POST') return await createTicket(env, request, 'portal');
+      if (path === '/api/tickets/status' && method === 'GET') return await ticketStatus(env, request, url);
+      if (path === '/api/tickets/follow-up' && method === 'POST') return await ticketFollowUp(env, request);
+      if (path === '/spotlight-media' && (method === 'GET' || method === 'HEAD')) return await spotlightMedia(env, request);
+      m = /^\/media\/([\w-]+)$/.exec(path);
+      if (m && (method === 'GET' || method === 'HEAD')) return await mediaRoute(env, request, m[1]);
+
+      if (path.startsWith('/api/admin/')) {
+        if (path === '/api/admin/login' && method === 'POST') return await adminLogin(env, request);
+        const mutation = method !== 'GET' && method !== 'HEAD';
+        const auth = await requireAdmin(env, request, mutation);
+        if (auth.error) return auth.error;
+        const s = auth.settings;
+        if (path === '/api/admin/logout' && method === 'POST') {
+          const res = json({ ok: true }, 200, NO_STORE);
+          for (const c of clearCookies) res.headers.append('set-cookie', c);
+          return res;
+        }
+        if (path === '/api/admin/me' && method === 'GET') return json({ ok: true }, 200, NO_STORE);
+        if (path === '/api/admin/videos' && method === 'GET') return await adminVideos(env, url);
+        m = /^\/api\/admin\/videos\/([\w-]+)\/(preview|approve|reject|delete)$/.exec(path);
+        if (m) {
+          if (m[2] === 'preview' && method === 'GET') return await adminPreview(env, m[1]);
+          if (m[2] === 'approve' && method === 'POST') return await adminApprove(env, m[1]);
+          if (m[2] === 'reject' && method === 'POST') return await adminReject(env, request, m[1]);
+          if (m[2] === 'delete' && method === 'POST') return await adminDeleteVideo(env, m[1]);
+        }
+        m = /^\/api\/admin\/videos\/([\w-]+)$/.exec(path);
+        if (m && method === 'PATCH') return await adminEditVideo(env, request, m[1]);
+        if (path === '/api/admin/tickets' && method === 'GET') return await adminTickets(env, url);
+        m = /^\/api\/admin\/tickets\/([\w-]+)\/replies(?:\/([\w-]+))?$/.exec(path);
+        if (m && ((method === 'POST' && !m[2]) || ((method === 'PATCH' || method === 'DELETE') && m[2]))) {
+          return await adminTicketReply(env, request, m[1], m[2]);
+        }
+        m = /^\/api\/admin\/tickets\/([\w-]+)$/.exec(path);
+        if (m && method === 'PATCH') return await adminTicketPatch(env, request, m[1]);
+        if (m && method === 'DELETE') return await adminTicketDelete(env, m[1]);
+        if (path === '/api/admin/menu' && method === 'PUT') return await adminMenu(env, request, s);
+        if (path === '/api/admin/settings' && method === 'GET') return await adminSettingsGet(env, s);
+        if (path === '/api/admin/settings' && method === 'PUT') return await adminSettingsPut(env, request, s);
+        if (path === '/api/admin/announcements' && (method === 'GET' || method === 'POST')) return await adminAnnouncements(env, request, null);
+        m = /^\/api\/admin\/announcements\/([\w-]+)$/.exec(path);
+        if (m && (method === 'PATCH' || method === 'DELETE')) return await adminAnnouncements(env, request, m[1]);
+        if (path === '/api/admin/spotlight' && method === 'PUT') return await adminSpotlight(env, request, s);
+        if (path === '/api/admin/spotlight/upload/start' && method === 'POST') return await spotlightUploadStart(env, request, s);
+        if (path === '/api/admin/spotlight/upload/complete' && method === 'POST') return await spotlightUploadComplete(env, request);
+        if (path === '/api/admin/spotlight/file' && method === 'DELETE') return await spotlightFileDelete(env);
+        if (path === '/api/admin/activity' && method === 'GET') return await adminActivityList(env);
+        if (path === '/api/admin/cleanup' && method === 'POST') return await adminCleanup(env);
+        return err(404, 'not_found', 'Not found.');
+      }
+      return err(404, 'not_found', 'Not found.');
+    } catch (e) {
+      console.error('worker error', e && e.message);
+      return err(500, 'server_error', 'Something went wrong. Please try again later.');
+    }
+  },
+};
