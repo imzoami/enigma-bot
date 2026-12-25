@@ -1,3 +1,4 @@
+// ---- util.js ----
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -188,9 +189,9 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
+// ---- b2.js ----
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
-
 
 let cachedKey = null; // {date, secret, keyBytes}
 
@@ -339,6 +340,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
+// ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
 
 
@@ -397,6 +399,7 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
+// ---- ai.js ----
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
@@ -471,6 +474,7 @@ async function aiReply(env, userText, settings = {}) {
   }
 }
 
+// ---- index.js ----
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
@@ -659,7 +663,7 @@ async function publicBootstrap(env, request) {
     } : { name: '', description: '', image_url: '', media: null, video: null },
     support_categories: Array.isArray(s['support.categories']) ? s['support.categories'] : [],
     turnstile_site_key: env.TURNSTILE_SITE_KEY || '',
-    app_version: '2026-12-25-worker-upload-v2',
+    app_version: '2026-12-25-glass-ice-v3',
     upload_limits: { max_video_mb: capsOf(s)['caps.max_video_mb'] },
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1425,7 +1429,7 @@ async function adminSpotlight(env, request, settings) {
 
 async function adminActivityList(env) {
   const { results } = await env.DB.prepare(
-    'SELECT id, action, target_type, target_id, before_status, after_status, created_at FROM admin_activity ORDER BY created_at DESC LIMIT 20',
+    'SELECT id, action, target_type, target_id, before_status, after_status, detail_json, created_at FROM admin_activity ORDER BY created_at DESC LIMIT 20',
   ).all();
   return json({ activity: results }, 200, NO_STORE);
 }
