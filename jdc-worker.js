@@ -2,6 +2,7 @@
 // Generated from worker/src/{util,b2,auth,index}.js (imports inlined). No secrets in this file.
 // Bindings/vars/secrets are set in Cloudflare dashboard: D1 binding DB, vars B2_*/TURNSTILE_*, secrets per DEPLOY-PREP.md.
 
+
 // ===== util.js =====
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
@@ -196,6 +197,7 @@ function jpegMagicOk(first16) {
 // ===== b2.js =====
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
+
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -310,25 +312,25 @@ async function b2Delete(cfg, key) {
 }
 
 // ===== auth.js =====
-// Admin password (PBKDF2 + pepper) and signed session cookie. Design section 4 + 7.1.
+// Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
 
-// Stored hash format (Worker secret ADMIN_PASSWORD_HASH, created by
-// scripts/hash-password.mjs, never in code/D1/frontend):
-//   pbkdf2-sha256$<iterations>$<salt_b64url>$<hash_b64url>
-// The value fed to PBKDF2 is HMAC-SHA256(pepper, password); pepper is the
-// separate Worker secret ADMIN_PEPPER.
+
+// Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
+// in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
+// in constant time so neither length nor matching prefix leaks through timing.
+// ADMIN_PEPPER is optional: when set, both values are HMACed with it first.
 async function verifyPassword(env, password) {
-  const stored = env.ADMIN_PASSWORD_HASH || '';
-  const parts = stored.split('$');
-  if (parts.length !== 4 || parts[0] !== 'pbkdf2-sha256') return false;
-  const iterations = Number(parts[1]);
-  if (!iterations || iterations > 100000) return false;
-  const salt = b64urlDecode(parts[2]);
-  const peppered = await hmacHex(env.ADMIN_PEPPER || '', password);
-  const key = await crypto.subtle.importKey('raw', enc.encode(peppered), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
-  return timingSafeEqual(b64url(bits), parts[3]);
+  const expected = env.ADMIN_PASSWORD;
+  if (typeof expected !== 'string' || expected.length === 0) return false;
+  if (typeof password !== 'string' || password.length === 0) return false;
+  const digest = env.ADMIN_PEPPER
+    ? (value) => hmacHex(env.ADMIN_PEPPER, value)
+    : sha256Hex;
+  const [actualDigest, expectedDigest] = await Promise.all([
+    digest(password),
+    digest(expected),
+  ]);
+  return timingSafeEqual(actualDigest, expectedDigest);
 }
 
 async function makeSession(env, sessionVersion) {
@@ -373,6 +375,7 @@ const clearCookies = [
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
 // Visitors never receive pending-video or ticket data.
+
 const NO_STORE = { 'cache-control': 'no-store' };
 const MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
