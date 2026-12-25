@@ -1,0 +1,23 @@
+{
+  "name": "jdc-api",
+  "main": "jdc-worker.js",
+  "compatibility_date": "2026-12-25",
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "jdc-db",
+      "database_id": "4bba31a5-1311-4001-8120-181a4ce3d5b4"
+    }
+  ],
+  "vars": {
+    "B2_BUCKET": "jdc-private-410",
+    "B2_ENDPOINT": "s3.eu-central-003.backblazeb2.com",
+    "B2_REGION": "eu-central-003",
+    "TURNSTILE_HOSTNAME": "jdc-tournament.pages.dev",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAHBeQ9BjlHng-vAl"
+  }
+}
