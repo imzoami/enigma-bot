@@ -1,4 +1,3 @@
-// ===== util.js =====
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -189,9 +188,10 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
-// ===== b2.js =====
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
+
+
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -290,7 +290,9 @@ async function b2Request(cfg, method, key, { headers = {}, query = '', body = un
   const signature = hex(await hmacBytes(keyBytes, stringToSign));
   const authorization = `AWS4-HMAC-SHA256 Credential=${cfg.keyId}/${scope}, SignedHeaders=${signedNames.join(';')}, Signature=${signature}`;
   const url = b2Url(cfg, key) + (query ? '?' + query : '');
-  return fetch(url, { method, headers: { ...allHeaders, authorization }, body, duplex: body ? 'half' : undefined });
+  const init = { method, headers: { ...allHeaders, authorization }, body };
+  if (body instanceof ReadableStream) init.duplex = 'half';
+  return fetch(url, init);
 }
 
 async function b2Head(cfg, key) {
@@ -337,8 +339,8 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
-// ===== auth.js =====
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
+
 
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
@@ -395,7 +397,6 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
-// ===== ai.js =====
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
@@ -470,11 +471,11 @@ async function aiReply(env, userText, settings = {}) {
   }
 }
 
-// ===== index.js =====
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
 // Visitors never receive pending-video or ticket data.
+
 const NO_STORE = { 'cache-control': 'no-store' };
 const MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -863,11 +864,16 @@ async function uploadFile(env, request, id) {
     }
     await b2PutStream(b2Config(env), v.incomplete_key, bytes, v.content_type, v.size_bytes);
   } catch (e) {
-    const code = e && e.code ? ` ${e.code}` : '';
-    const status = e && e.status ? ` ${e.status}` : '';
-    try { await activity(env, 'upload_storage_failed', 'video', id, null, null, `B2${status}${code}`.trim()); } catch { /* log best effort */ }
+    const cfg = b2Config(env);
+    const status = (e && e.status) || '';
+    const code = (e && e.code) || '';
+    const message = String((e && (e.b2Message || e.message)) || 'unknown storage error')
+      .replace(/(password|token|secret|key)\s*[:=]\s*\S+/gi, '$1=[redacted]').slice(0, 200);
+    const detail = `B2 status=${status || 'none'} code=${code || 'none'} message=${message} endpoint=${cfg.endpoint || 'missing'} bucket=${cfg.bucket || 'missing'} region=${cfg.region || 'missing'}`;
+    try { await activity(env, 'upload_storage_failed', 'video', id, null, null, detail); } catch { /* log best effort */ }
+    const exact = [status, code].filter(Boolean).join(' ') || message;
     return err(502, 'storage_failed',
-      `Upload failed at the storage step (storage error${status}${code}). Please try again. Large videos may need Wi-Fi.`);
+      `Upload failed at the storage step (storage error ${exact}). Please try again. Large videos may need Wi-Fi.`);
   }
   return json({ video_id: id, status: 'uploaded' }, 200, NO_STORE);
 }
