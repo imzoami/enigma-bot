@@ -1,9 +1,4 @@
-// JDC API Worker — single-file bundle for Cloudflare dashboard paste.
-// Generated from worker/src/{util,b2,auth,index}.js (imports inlined). No secrets in this file.
-// Bindings/vars/secrets are set in Cloudflare dashboard: D1 binding DB, vars B2_*/TURNSTILE_*, secrets per DEPLOY-PREP.md.
-
-
-// ===== util.js =====
+// ---- util.js ----
 // Pure helpers shared by the Worker and the local tests.
 const enc = new TextEncoder();
 
@@ -194,7 +189,7 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 0xff && first16[1] === 0xd8 && first16[2] === 0xff;
 }
 
-// ===== b2.js =====
+// ---- b2.js ----
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
@@ -258,7 +253,7 @@ async function presign(cfg, method, key, expiresSec, signedHeaders = {}) {
 }
 
 // Server-side signed request (HEAD / GET range / copy / delete).
-async function b2Request(cfg, method, key, { headers = {}, query = '' } = {}) {
+async function b2Request(cfg, method, key, { headers = {}, query = '', body = undefined } = {}) {
   const now = new Date();
   const date = amzDate(now).slice(0, 8);
   const stamp = amzDate(now);
@@ -273,7 +268,7 @@ async function b2Request(cfg, method, key, { headers = {}, query = '' } = {}) {
   const signature = hex(await hmacBytes(keyBytes, stringToSign));
   const authorization = `AWS4-HMAC-SHA256 Credential=${cfg.keyId}/${scope}, SignedHeaders=${signedNames.join(';')}, Signature=${signature}`;
   const url = b2Url(cfg, key) + (query ? '?' + query : '');
-  return fetch(url, { method, headers: { ...allHeaders, authorization } });
+  return fetch(url, { method, headers: { ...allHeaders, authorization }, body, duplex: body ? 'half' : undefined });
 }
 
 async function b2Head(cfg, key) {
@@ -311,7 +306,16 @@ async function b2Delete(cfg, key) {
   // deletes hidden versions within 1 day (design 9.5).
 }
 
-// ===== auth.js =====
+async function b2PutStream(cfg, key, body, contentType, contentLength) {
+  const res = await b2Request(cfg, 'PUT', key, {
+    headers: { 'content-type': contentType, 'content-length': String(contentLength) },
+    body,
+  });
+  if (!res.ok) throw new Error(`B2 PUT ${key} failed: ${res.status}`);
+  return res;
+}
+
+// ---- auth.js ----
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
 
 
@@ -370,7 +374,82 @@ const clearCookies = [
   'jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0',
 ];
 
-// ===== index.js =====
+// ---- ai.js ----
+// AI auto-reply for support tickets / Support Us.
+// Website topics only. No personal or internal information, ever.
+const AI_FALLBACK =
+  'Thank you for your message. Our team will read it and reply here. '
+  + 'Please save your ticket code and check back for the admin reply.';
+const AI_REFUSAL =
+  'I can only help with this website: Home, Videos upload and approval, '
+  + 'Support tickets, joining the club, announcements, Spotlight, menu and social links. '
+  + 'For anything else, please wait for the admin reply on your ticket.';
+
+const WEBSITE_FACTS = [
+  'This is the official website of the 410 JUTTDONTCARE Ludo Star Club.',
+  'Home page: club code with a Copy button, announcements, Spotlight, and social links.',
+  'Videos page: visitors upload a video (MP4, WebM or MOV) with their name, a title and the video date. Videos appear publicly only after admin approval. Pending videos are private.',
+  'Support page: visitors send a support ticket and get a ticket code. They check status and admin replies with that code, and can send a follow-up message.',
+  'Support Us: a general message to the club team; it also gives a ticket code.',
+  'Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.',
+  'Announcements and Spotlight are posted by the admin on the Home page.',
+  'Menu items (Home, Videos, Support) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.',
+  'Social links are on the Home page under Follow Us.',
+  'If you do not know the answer from these facts, say the admin will reply on the ticket. Never invent facts, dates, codes or links.',
+].join('\n');
+
+const BLOCKED = /\b(password|passwd|token|api[\s-]?key|secret|credential|backend|source code|codebase|server|hosting|host|storage|bucket|payload|database|admin panel login|personal|phone number|address|salary|income)\b/i;
+
+function isBlockedTopic(text) {
+  return BLOCKED.test(String(text || ''));
+}
+
+async function aiReply(env, userText, settings = {}) {
+  const text = String(userText || '').slice(0, 2000);
+  if (isBlockedTopic(text)) return AI_REFUSAL;
+  if (!env.OPENAI_API_KEY) return AI_FALLBACK;
+  const model = env.OPENAI_MODEL || 'gpt-4o-mini';
+  const clubCode = settings['site.club_code'] || '';
+  try {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${env.OPENAI_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 300,
+        temperature: 0.3,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are the auto-reply assistant for a Ludo Star club website support ticket. '
+              + 'Reply in the same language the visitor used. Keep it short and friendly. '
+              + 'Only answer about this website using these facts:\n' + WEBSITE_FACTS
+              + (clubCode ? `\nThe current club code shown on the Home page is ${clubCode}.` : '')
+              + '\nNever discuss personal matters, internal/backend/code/hosting/storage details, '
+              + 'passwords, tokens, keys or admin private data. If asked, politely refuse and '
+              + 'say the admin will reply. You are an auto reply, not the admin; never claim '
+              + 'a video or ticket has been approved or resolved.',
+          },
+          { role: 'user', content: text },
+        ],
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return AI_FALLBACK;
+    const data = await res.json();
+    const reply = data?.choices?.[0]?.message?.content?.trim();
+    if (!reply) return AI_FALLBACK;
+    return reply.slice(0, 2000);
+  } catch {
+    return AI_FALLBACK;
+  }
+}
+
+// ---- index.js ----
 // JDC website Worker: trusted backend (final B2 design).
 // Pages frontend -> /api/* + /media/:id -> D1 + Backblaze B2 private bucket.
 // Players have no login; the only login is the single admin, server-side.
@@ -698,6 +777,27 @@ async function uploadComplete(env, request, id) {
   return json({ video_id: id, status: claimed ? 'pending' : 'pending' }, 200, NO_STORE);
 }
 
+
+// Worker-through upload: browser PUTs the file to the Worker (same origin,
+// no B2 CORS), Worker streams it to private B2. Caps/type/size were already
+// reserved at start; complete still verifies size/type/magic bytes.
+async function uploadFile(env, request, id) {
+  const token = request.headers.get('x-complete-token') || '';
+  const v = await loadUpload(env, id, token);
+  if (!v || v.status !== 'uploading') return err(404, 'not_found', 'Upload not found.');
+  const length = Number(request.headers.get('content-length') || 0);
+  if (length !== v.size_bytes) {
+    return err(400, 'size_mismatch', 'Uploaded file size does not match. Please try again.');
+  }
+  if (!request.body) return err(400, 'empty_upload', 'Upload was not received. Please try again.');
+  try {
+    await b2PutStream(b2Config(env), v.incomplete_key, request.body, v.content_type, v.size_bytes);
+  } catch {
+    return err(502, 'storage_failed', 'Upload failed at the storage step. Please try again. Large videos may need Wi-Fi.');
+  }
+  return json({ video_id: id, status: 'uploaded' }, 200, NO_STORE);
+}
+
 async function uploadCancel(env, request, id) {
   const body = await bodyJson(request);
   const v = await loadUpload(env, id, body.complete_token);
@@ -732,6 +832,24 @@ async function uploadRefreshUrl(env, request, id) {
 }
 
 // ---------- tickets ----------
+
+async function addAiReply(env, ticketId, userText, settings) {
+  try {
+    const count = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1 AND sender = 'ai'",
+    ).bind(ticketId).first();
+    const total = await env.DB.prepare(
+      'SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1',
+    ).bind(ticketId).first();
+    if (count.c >= 10 || total.c >= 20) return;
+    const reply = await aiReply(env, userText, settings);
+    await env.DB.prepare(
+      "INSERT INTO ticket_replies (id, ticket_id, sender, body, created_at, updated_at) VALUES (?1, ?2, 'ai', ?3, ?4, ?4)",
+    ).bind(uuid(), ticketId, reply, nowSec()).run();
+    await env.DB.prepare('UPDATE support_tickets SET updated_at = ?2 WHERE id = ?1').bind(ticketId, nowSec()).run();
+  } catch { /* ticket stays; admin reply still possible */ }
+}
+
 async function createTicket(env, request, source) {
   const s = await loadSettings(env);
   if (!menuOf(s).support) return err(403, 'support_closed', MSG.supportClosed);
@@ -773,6 +891,7 @@ async function createTicket(env, request, source) {
     await releaseCounter(env, day, 'tickets_created', 'global');
     throw e;
   }
+  await addAiReply(env, id, question, s);
   return json({ ticket_code: code, status: 'open' }, 201, NO_STORE);
 }
 
@@ -827,6 +946,7 @@ async function ticketFollowUp(env, request) {
   await env.DB.prepare(
     "UPDATE support_tickets SET status = 'open', closed_at = NULL, updated_at = ?2 WHERE id = ?1",
   ).bind(t.id, nowSec()).run();
+  await addAiReply(env, t.id, message, s);
   return json({ ok: true, status: 'open' }, 201, NO_STORE);
 }
 
@@ -1552,6 +1672,8 @@ export default {
       let m = /^\/api\/public\/videos\/([\w-]+)$/.exec(path);
       if (m && method === 'GET') return await publicVideo(env, m[1]);
       if (path === '/api/uploads/start' && method === 'POST') return await uploadStart(env, request);
+      m = /^\/api\/uploads\/([\w-]+)\/file$/.exec(path);
+      if (m && method === 'PUT') return await uploadFile(env, request, m[1]);
       m = /^\/api\/uploads\/([\w-]+)\/(complete|cancel|refresh-url)$/.exec(path);
       if (m && method === 'POST') {
         if (m[2] === 'complete') return await uploadComplete(env, request, m[1]);
