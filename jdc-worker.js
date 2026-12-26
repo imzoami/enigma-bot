@@ -193,6 +193,7 @@ function jpegMagicOk(first16) {
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
+
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -354,6 +355,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
 
 
+
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
 // in constant time so neither length nor matching prefix leaks through timing.
@@ -413,8 +415,7 @@ const clearCookies = [
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
 const AI_FALLBACK =
-  'Thank you for your message. Our team will read it and reply here. '
-  + 'Please save your ticket code and check back for the admin reply.';
+  'Thank you for your message! Our team will reply here shortly.'
 const AI_REFUSAL =
   'I can only help with this website: Home, Videos upload and approval, '
   + 'Support tickets, joining the club, announcements, Spotlight, menu and social links. '
@@ -425,7 +426,7 @@ const WEBSITE_FACTS = [
   'Home page: club code with a Copy button, announcements, Spotlight, and social links.',
   'Videos page: visitors upload a video (MP4, WebM or MOV) with their name, a title and the video date. Videos appear publicly only after admin approval. Pending videos are private.',
   'Support page: visitors send a support ticket and get a ticket code. They check status and admin replies with that code, and can send a follow-up message.',
-  'Support Us: a general message to the club team; it also gives a ticket code.',
+  'Support Us: a live chat on the website for a quick reply.',
   'Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.',
   'Announcements and Spotlight are posted by the admin on the Home page.',
   'Menu items (Home, Videos, Support) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.',
@@ -454,14 +455,14 @@ async function aiReply(env, userText, settings = {}) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 300,
+        max_tokens: 120,
         temperature: 0.3,
         messages: [
           {
             role: 'system',
             content:
               'You are the auto-reply assistant for a Ludo Star club website support ticket. '
-              + 'Reply in the same language the visitor used. Keep it short and friendly. '
+              + 'Reply in the same language the visitor used. Maximum 2 short lines. '
               + 'Only answer about this website using these facts:\n' + WEBSITE_FACTS
               + (clubCode ? `\nThe current club code shown on the Home page is ${clubCode}.` : '')
               + '\nNever discuss personal matters, internal/backend/code/hosting/storage details, '
@@ -973,6 +974,56 @@ async function uploadRefreshUrl(env, request, id) {
 
 // ---------- tickets ----------
 
+// ---------- support alert classification (important / personal / abuse) ----------
+// AI still replies normally. This only flags the ticket for Enigma/Umair:
+// Admin Activity gets a support_alert row, and if a notify secret is set on
+// the Worker the same alert is pushed out (no ticket code, no secrets).
+const ALERT_RULES = [
+  ['abuse', /\b(fuck|fucking|bitch|bastard|asshole|shit|idiot|stupid|bewaqoof|pagal|gandu|harami|kutta|kamina|lanat|bakwas band|chup kar)\b/i],
+  ['personal', /\b(password|passwd|token|api[\s-]?key|secret|credential|phone number|mobile number|whatsapp number|address|ghar ka pata|personal|private baat|salary|income|paisay|paisa|bank|account number|otp|verification code)\b/i],
+  ['important', /\b(urgent|emergency|important|zaroori|jaldi|hack|hacked|ban|banned|account lost|account gaya|fraud|scam|dhoka|payment|police|legal|threat|dhamki|complain|complaint|shikayat|serious|bara masla|big problem)\b/i],
+];
+function classifySupportAlert(text, category = '') {
+  const t = String(text || '');
+  const reasons = ALERT_RULES.filter(([, re]) => re.test(t)).map(([r]) => r);
+  if (category === 'Report a problem' && !reasons.includes('important')) reasons.push('important');
+  return reasons;
+}
+async function maybeSupportAlert(env, { ticketId, source, category, name, text }) {
+  const reasons = classifySupportAlert(text, category);
+  if (!reasons.length) return reasons;
+  const detail = {
+    alert: true, reasons, source, category: category || null,
+    name: String(name || '').slice(0, 60),
+    preview: String(text || '').replace(/\s+/g, ' ').slice(0, 160),
+  };
+  try { await activity(env, 'support_alert', 'ticket', ticketId, null, reasons.join(','), detail); } catch { /* best effort */ }
+  // External push to Enigma, only if the secret is configured on the Worker.
+  // SUPPORT_ALERT_NTFY_TOPIC: ntfy topic Enigma watches (secret, never in code).
+  // SUPPORT_ALERT_WEBHOOK_URL: optional generic webhook (secret URL).
+  const payload = { type: 'jdc-support-alert', ...detail, ticket_id: ticketId };
+  try {
+    if (env.SUPPORT_ALERT_NTFY_TOPIC) {
+      await fetch('https://ntfy.adminforge.de/' + encodeURIComponent(String(env.SUPPORT_ALERT_NTFY_TOPIC).trim()), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Title: 'JDC Support Alert: ' + reasons.join(', '), Priority: 'high', Tags: 'warning' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(3000),
+      });
+    }
+    if (env.SUPPORT_ALERT_WEBHOOK_URL) {
+      await fetch(String(env.SUPPORT_ALERT_WEBHOOK_URL).trim(), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(3000),
+      });
+    }
+  } catch {
+    try { await activity(env, 'support_alert_failed', 'ticket', ticketId, null, reasons.join(','), { alert: true, reasons }); } catch { /* best effort */ }
+  }
+  return reasons;
+}
+
+
 async function addAiReply(env, ticketId, userText, settings) {
   try {
     const count = await env.DB.prepare(
@@ -1029,6 +1080,7 @@ async function createTicket(env, request, source) {
     throw e;
   }
   await addAiReply(env, id, question, s);
+  await maybeSupportAlert(env, { ticketId: id, source, category, name, text: question });
   return json({ ticket_code: code, status: 'open' }, 201, NO_STORE);
 }
 
@@ -1066,7 +1118,7 @@ async function ticketFollowUp(env, request) {
   if (!code) return err(404, 'not_found', 'Ticket not found.');
   if (!message) return err(400, 'invalid_message', 'Please write your message.');
   const t = await env.DB.prepare(
-    'SELECT id, status FROM support_tickets WHERE code_hash = ?1',
+    'SELECT id, status, source, category, name FROM support_tickets WHERE code_hash = ?1',
   ).bind(await hmacHex(env.TICKET_PEPPER || '', code)).first();
   if (!t) return err(404, 'not_found', 'Ticket not found.');
   const count = await env.DB.prepare(
@@ -1081,6 +1133,7 @@ async function ticketFollowUp(env, request) {
     "UPDATE support_tickets SET status = 'open', closed_at = NULL, updated_at = ?2 WHERE id = ?1",
   ).bind(t.id, nowSec()).run();
   await addAiReply(env, t.id, message, s);
+  await maybeSupportAlert(env, { ticketId: t.id, source: t.source, category: t.category, name: t.name, text: message });
   return json({ ok: true, status: 'open' }, 201, NO_STORE);
 }
 
@@ -1273,6 +1326,11 @@ async function adminTickets(env, url) {
       'SELECT id, sender, body, created_at, updated_at FROM ticket_replies WHERE ticket_id = ?1 ORDER BY created_at ASC',
     ).bind(t.id).all();
     t.replies = replies;
+    const alertRow = await env.DB.prepare(
+      "SELECT after_status FROM admin_activity WHERE action = 'support_alert' AND target_id = ?1 ORDER BY created_at DESC LIMIT 1",
+    ).bind(t.id).first();
+    t.alert = !!alertRow;
+    t.alert_reasons = alertRow ? String(alertRow.after_status || '').split(',').filter(Boolean) : [];
   }
   return json({ tickets: results }, 200, NO_STORE);
 }
