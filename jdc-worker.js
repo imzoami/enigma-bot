@@ -193,7 +193,6 @@ function jpegMagicOk(first16) {
 // Minimal SigV4 signer + Backblaze B2 S3-compatible client.
 // No AWS SDK (CPU budget, design 7.1). Date-scoped signing key cached in isolate.
 
-
 let cachedKey = null; // {date, secret, keyBytes}
 
 async function signingKey(secret, date, region) {
@@ -355,7 +354,6 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 // Admin password (plain Worker secret, timing-safe compare) and signed session cookie.
 
 
-
 // Admin password is the Worker secret ADMIN_PASSWORD (plain value set only
 // in Cloudflare secrets, never in code/D1/frontend). Compare SHA-256 digests
 // in constant time so neither length nor matching prefix leaks through timing.
@@ -414,8 +412,8 @@ const clearCookies = [
 // ---- ai.js ----
 // AI auto-reply for support tickets / Support Us.
 // Website topics only. No personal or internal information, ever.
-const AI_FALLBACK =
-  'Thank you for your message! Our team will reply here shortly.'
+// If OpenAI is unavailable, a topic-aware short guide is used instead of a
+// generic repeat, and a safe error code is returned for Activity logging.
 const AI_REFUSAL =
   'I can only help with this website: Home, Videos upload and approval, '
   + 'Support tickets, joining the club, announcements, Spotlight, menu and social links. '
@@ -424,7 +422,7 @@ const AI_REFUSAL =
 const WEBSITE_FACTS = [
   'This is the official website of the 410 JUTTDONTCARE Ludo Star Club.',
   'Home page: club code with a Copy button, announcements, Spotlight, and social links.',
-  'Videos page: visitors upload a video (MP4, WebM or MOV) with their name, a title and the video date. Videos appear publicly only after admin approval. Pending videos are private.',
+  'Videos page: open Videos, write your name, video title and date, choose the video from your gallery, complete the verification once, then tap Upload. Videos appear publicly only after admin approval. Pending videos are private.',
   'Support page: visitors send a support ticket and get a ticket code. They check status and admin replies with that code, and can send a follow-up message.',
   'Support Us: a live chat on the website for a quick reply.',
   'Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.',
@@ -440,12 +438,111 @@ function isBlockedTopic(text) {
   return BLOCKED.test(String(text || ''));
 }
 
-async function aiReply(env, userText, settings = {}) {
-  const text = String(userText || '').slice(0, 2000);
-  if (isBlockedTopic(text)) return AI_REFUSAL;
-  if (!env.OPENAI_API_KEY) return AI_FALLBACK;
-  const model = env.OPENAI_MODEL || 'gpt-4o-mini';
+// Roman Urdu (Latin script) detection: common words a visitor types.
+const ROMAN_URDU = /\b(mu?jhe?|muja|mujhe|kasa|kaise|kese|nhi|nahi|btana|batao|btao|samj|samajh|chahiya|chahiye|karna|karo|mera|meri|kahan|kidhar|kyun|kyo|wala|wali|hai|hain|ho|raha|rhi|gaya|gya|zara|yar|bhai|sirf|phir|abhi|abi|theek|acha|shukriya|assalam|salam)\b/i;
+
+function isRomanUrdu(text) {
+  return ROMAN_URDU.test(String(text || ''));
+}
+
+// Urdu/Arabic script detection: visitor wrote in Urdu script, reply in it.
+function isUrduScript(text) {
+  return /[\u0600-\u06FF]/.test(String(text || ''));
+}
+
+// Topic-aware fallback: direct short guide in the visitor's language.
+// Never a generic "team will reply" repeat.
+function fallbackReply(userText, settings = {}) {
+  const text = String(userText || '').toLowerCase();
+  const urdu = isRomanUrdu(text);
+  const urduScript = isUrduScript(text);
   const clubCode = settings['site.club_code'] || '';
+  const pick = (en, ur, urScript) => (urduScript && urScript ? urScript : urdu ? ur : en);
+
+  if (/\b(video|upload|gallery|clip)\b/.test(text) || /ویڈیو|اپلوڈ/.test(text)) {
+    return pick(
+      'Open the Videos page, write your name, video title and date, then choose your video from the gallery.\nComplete the verification once and tap Upload; it shows after admin approval.',
+      'Videos page kholo, apna naam, video ka title aur date likho, phir gallery se video choose karo.\nVerification ek dafa complete karke Upload dabao; admin approve kare to video website par ayegi.',
+      'ویڈیوز پیج کھولیں، اپنا نام، ویڈیو کا ٹائٹل اور تاریخ لکھیں، پھر گیلری سے ویڈیو منتخب کریں۔\nتصدیق ایک دفعہ مکمل کر کے اپلوڈ دبائیں؛ ایڈمن منظور کرے تو ویڈیو ویب سائٹ پر آئے گی۔');
+  }
+  if (/\b(join|club code|code|member|add ho|shamil)\b/.test(text) || /کلب|جوائن|کوڈ/.test(text)) {
+    return pick(
+      `Copy the club code${clubCode ? ' ' + clubCode : ''} from the Home page and use it in Ludo Star to join.\nIf joining fails, send a Support ticket in the Club joining category.`,
+      `Home page se club code${clubCode ? ' ' + clubCode : ''} copy karke Ludo Star mein use karo, club join ho jayega.\nJoin na ho to Support mein Club joining category ka ticket bhejo.`,
+      `ہوم پیج سے کلب کوڈ${clubCode ? ' ' + clubCode : ''} کاپی کر کے لڈو اسٹار میں استعمال کریں، کلب جوائن ہو جائے گا۔\nجوائن نہ ہو تو سپورٹ میں کلب جوائننگ کیٹیگری کا ٹکٹ بھیجیں۔`);
+  }
+  if (/\b(ticket|status|reply|jawab|follow)\b/.test(text) || /ٹکٹ|جواب/.test(text)) {
+    return pick(
+      'On the Support page, enter your ticket code under Check Ticket Status to see the admin reply.\nYou can also send a follow-up message from there.',
+      'Support page par Check Ticket Status mein apna ticket code likho, admin ka reply wahan dikhega.\nWahin se follow-up message bhi bhej sakte ho.',
+      'سپورٹ پیج پر ٹکٹ اسٹیٹس میں اپنا ٹکٹ کوڈ لکھیں، ایڈمن کا جواب وہاں نظر آئے گا۔\nوہیں سے فالو اپ پیغام بھی بھیج سکتے ہیں۔');
+  }
+  if (/\b(announcement|spotlight|news|update)\b/.test(text)) {
+    return pick(
+      'Announcements and Spotlight are on the Home page, posted by the admin.\nCheck the Home page for the latest club updates.',
+      'Announcements aur Spotlight Home page par hain, admin wahan post karta hai.\nLatest club updates ke liye Home page check karo.',
+      'اعلانات اور اسپاٹ لائٹ ہوم پیج پر ہیں، ایڈمن وہاں پوسٹ کرتا ہے۔\nتازہ کلب اپڈیٹس کے لیے ہوم پیج دیکھیں۔');
+  }
+  if (/\b(snapchat|facebook|instagram|social|follow)\b/.test(text)) {
+    return pick(
+      'Social links are on the Home page under Follow Us.\nTap the button there to open the club profile.',
+      'Social links Home page par Follow Us ke neeche hain.\nWahan button dabao, club profile khul jayegi.',
+      'سوشل لنکس ہوم پیج پر فالو اس کے نیچے ہیں۔\nوہاں بٹن دبائیں، کلب پروفائل کھل جائے گی۔');
+  }
+  if (/^\s*(hi|hello|hey|salam|assalam|aoa)\b/.test(text) || /^\s*(السلام|سلام)/.test(text)) {
+    return pick(
+      'Hello! Ask me about video upload, joining the club, or support tickets.\nI will guide you here in short.',
+      'Salam! Video upload, club join ya support ticket ke bare mein poocho.\nMain yahin short mein guide kar dunga.',
+      'السلام علیکم! ویڈیو اپلوڈ، کلب جوائن یا سپورٹ ٹکٹ کے بارے میں پوچھیں۔\nمیں یہیں مختصر رہنمائی کر دوں گا۔');
+  }
+  return pick(
+    'I can guide you about video upload, joining the club, announcements and support tickets.\nPlease write your question in short, for example: how to upload a video?',
+    'Main video upload, club join, announcements aur support ticket ke bare mein guide kar sakta hoon.\nApna sawal short likho, maslan: video upload kasa karon?',
+    'میں ویڈیو اپلوڈ، کلب جوائن، اعلانات اور سپورٹ ٹکٹ کے بارے میں رہنمائی کر سکتا ہوں۔\nاپنا سوال مختصر لکھیں، مثلاً: ویڈیو اپلوڈ کیسے کروں؟');
+}
+
+// Kept for compatibility with older imports/tests.
+const AI_FALLBACK = fallbackReply('');
+
+function safeErrorCode(raw) {
+  const code = String(raw || '').toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 60);
+  return code || 'unknown';
+}
+
+// Returns { reply, errorCode, model }. errorCode is null on a real AI reply,
+// otherwise a safe code (no key, no message text) for Activity logging.
+async function aiReplyDetailed(env, userText, settings = {}) {
+  const text = String(userText || '').slice(0, 2000);
+  const model = String(env.OPENAI_MODEL || 'gpt-4o-mini').trim() || 'gpt-4o-mini';
+  if (isBlockedTopic(text)) return { reply: AI_REFUSAL, errorCode: null, model };
+  if (!env.OPENAI_API_KEY) {
+    return { reply: fallbackReply(text, settings), errorCode: 'ai_key_missing', model };
+  }
+  // GPT-5 / o-series chat models reject max_tokens (and fixed temperature);
+  // they need max_completion_tokens. Sending the wrong field = HTTP 400 =
+  // silent generic fallback, which is exactly the bug being fixed.
+  const reasoning = /^(gpt-5|o[134])/.test(model);
+  const body = {
+    model,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are the auto-reply assistant for a Ludo Star club website live chat and support tickets. '
+          + 'Always reply in the exact same language AND script the visitor used, whatever it is: Roman Urdu question gets a Roman Urdu (Latin script) reply, English gets English, Urdu script gets Urdu script, Arabic gets Arabic, Hindi gets Hindi, and so on for every language. Never switch language or script. '
+          + 'Answer their actual question directly. Maximum 2 short lines. Never reply with a generic thank-you or "our team will reply shortly". '
+          + 'Only answer about this website using these facts:\n' + WEBSITE_FACTS
+          + (settings['site.club_code'] ? `\nThe current club code shown on the Home page is ${settings['site.club_code']}.` : '')
+          + '\nNever discuss personal matters, internal/backend/code/hosting/storage details, '
+          + 'passwords, tokens, keys or admin private data. If asked, politely refuse in their language and '
+          + 'say the admin will reply. You are an auto reply, not the admin; never claim '
+          + 'a video or ticket has been approved or resolved.',
+      },
+      { role: 'user', content: text },
+    ],
+  };
+  if (reasoning) body.max_completion_tokens = 300;
+  else { body.max_tokens = 160; body.temperature = 0.3; }
   try {
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
@@ -453,36 +550,29 @@ async function aiReply(env, userText, settings = {}) {
         'content-type': 'application/json',
         authorization: `Bearer ${env.OPENAI_API_KEY}`,
       },
-      body: JSON.stringify({
-        model,
-        max_tokens: 120,
-        temperature: 0.3,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You are the auto-reply assistant for a Ludo Star club website support ticket. '
-              + 'Reply in the same language the visitor used. Maximum 2 short lines. '
-              + 'Only answer about this website using these facts:\n' + WEBSITE_FACTS
-              + (clubCode ? `\nThe current club code shown on the Home page is ${clubCode}.` : '')
-              + '\nNever discuss personal matters, internal/backend/code/hosting/storage details, '
-              + 'passwords, tokens, keys or admin private data. If asked, politely refuse and '
-              + 'say the admin will reply. You are an auto reply, not the admin; never claim '
-              + 'a video or ticket has been approved or resolved.',
-          },
-          { role: 'user', content: text },
-        ],
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return AI_FALLBACK;
-    const data = await res.json();
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const code = safeErrorCode(data?.error?.code || data?.error?.type);
+      return { reply: fallbackReply(text, settings), errorCode: `openai_${res.status}_${code}`, model };
+    }
     const reply = data?.choices?.[0]?.message?.content?.trim();
-    if (!reply) return AI_FALLBACK;
-    return reply.slice(0, 2000);
-  } catch {
-    return AI_FALLBACK;
+    if (!reply) {
+      return { reply: fallbackReply(text, settings), errorCode: 'openai_empty_reply', model };
+    }
+    // Enforce the 2-line live-chat rule server-side too.
+    const twoLines = reply.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 2).join('\n');
+    return { reply: twoLines.slice(0, 2000), errorCode: null, model };
+  } catch (e) {
+    const code = e && e.name === 'TimeoutError' ? 'openai_timeout' : 'openai_network';
+    return { reply: fallbackReply(text, settings), errorCode: code, model };
   }
+}
+
+async function aiReply(env, userText, settings = {}) {
+  return (await aiReplyDetailed(env, userText, settings)).reply;
 }
 
 // ---- index.js ----
@@ -1033,7 +1123,11 @@ async function addAiReply(env, ticketId, userText, settings) {
       'SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1',
     ).bind(ticketId).first();
     if (count.c >= 10 || total.c >= 20) return;
-    const reply = await aiReply(env, userText, settings);
+    const { reply, errorCode, model } = await aiReplyDetailed(env, userText, settings);
+    if (errorCode) {
+      // Safe code only: no key, no visitor message. Lets admin see why AI fell back.
+      try { await activity(env, 'ai_reply_failed', 'ticket', ticketId, null, errorCode, { code: errorCode, model }); } catch { /* best effort */ }
+    }
     await env.DB.prepare(
       "INSERT INTO ticket_replies (id, ticket_id, sender, body, created_at, updated_at) VALUES (?1, ?2, 'ai', ?3, ?4, ?4)",
     ).bind(uuid(), ticketId, reply, nowSec()).run();
@@ -1851,7 +1945,7 @@ async function spotlightMedia(env, request) {
 }
 
 // ---------- router ----------
-export default {
+const __worker = {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -1935,3 +2029,5 @@ export default {
     }
   },
 };
+
+export default __worker;
