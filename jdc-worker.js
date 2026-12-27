@@ -702,7 +702,7 @@ async function publicBootstrap(env, request) {
     social: {
       facebook: s["social.facebook_on"] === false ? "" : s["social.facebook"] || "",
       instagram: s["social.instagram_on"] === false ? "" : s["social.instagram"] || "",
-      snapchat: s["social.snapchat_on"] === false ? "" : s["social.snapchat"] || "",
+      snapchat: s["social.snapchat_on"] === false ? "" : s["social.snapchat"] || "https://www.snapchat.com/add/jdc410official",
       whatsapp: s["social.whatsapp_on"] === true ? s["social.whatsapp"] || "" : ""
     },
     announcements: anns,
@@ -716,7 +716,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v29",
+    app_version: "2026-12-27-layout-v30",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
