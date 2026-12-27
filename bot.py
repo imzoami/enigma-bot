@@ -29,6 +29,7 @@ DM personal hai: DM mein spam-word delete nahi hota; server mein spam fast delet
 import asyncio
 import copy
 import difflib
+import hashlib
 import html
 import json
 import os
@@ -1504,7 +1505,7 @@ async def ai_reply(message: discord.Message, user_text: str):
             _typing_task.cancel()
             print(f"AI reply error for {uid}: {type(e).__name__}: {e}", flush=True)
             if isinstance(e, OpenAIKeyExpiredError):
-                warning = ("⚠️ Warning: AI chat is unavailable right now. "
+                warning = ("⚠️ Warning: OpenAI API key has expired. "
                            "Please try again later.")
             else:
                 warning = "Oops 😅 AI is busy or unavailable right now. Please try again later."
@@ -2123,25 +2124,52 @@ async def _fetch_image_data_uri(url):
     return f"data:{ctype};base64,{base64.b64encode(data).decode()}"
 
 
+_AVATAR_CLAIM_LOCKS = {}
+_AVATAR_CLAIMED = {}  # gid -> (sha256, ts): ek upload, ek hi consumer
+
+
 async def _avatar_from_firebase(gid):
-    if not FIREBASE_DATABASE_URL:
-        raise ValueError("FIREBASE_DATABASE_URL set nahi hai")
-    url = f"{FIREBASE_DATABASE_URL}/server_avatars/{gid}.json"
-    if FIREBASE_ID_TOKEN:
-        url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
-    async with _http_session().get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
-        if r.status != 200:
-            raise ValueError(f"Firebase se picture nahi mili (HTTP {r.status})")
-        v = await r.json()
-    if (not isinstance(v, str) or len(v) > 2_800_000
-            or not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+", v)):
-        raise ValueError("Upload ki hui picture nahi mili ya galat hai")
-    try:
-        async with _http_session().delete(url, timeout=aiohttp.ClientTimeout(total=10)) as r2:
-            await r2.read()  # kaam ho gaya, Firebase se hata do
-    except Exception:
-        pass
-    return v
+    # Do routes ek hi upload utha sakte hain: owner_server_avatar command
+    # aur 15s wala _avatar_queue_poller. Pehla claim karke Firebase se
+    # delete kar deta hai; doosre ko wahan null milta tha aur wo
+    # "picture nahi mili" ValueError log karta tha, halanke picture
+    # apply ho chuki hoti thi (26 Dec 22:22 OA). Lock + claimed marker:
+    # doosra consumer chup chaap None le, error nahi.
+    lock = _AVATAR_CLAIM_LOCKS.setdefault(str(gid), asyncio.Lock())
+    async with lock:
+        if not FIREBASE_DATABASE_URL:
+            raise ValueError("FIREBASE_DATABASE_URL set nahi hai")
+        url = f"{FIREBASE_DATABASE_URL}/server_avatars/{gid}.json"
+        if FIREBASE_ID_TOKEN:
+            url += "?auth=" + urllib.parse.quote(FIREBASE_ID_TOKEN)
+        async with _http_session().get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status != 200:
+                raise ValueError(f"Firebase se picture nahi mili (HTTP {r.status})")
+            v = await r.json()
+        claimed = _AVATAR_CLAIMED.get(str(gid))
+        recent = bool(claimed and time.time() - claimed[1] < 180)
+        if (not isinstance(v, str) or len(v) > 2_800_000
+                or not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+", v)):
+            if v is None and recent:
+                return None  # doosra route pehle hi apply kar chuka hai
+            raise ValueError("Upload ki hui picture nahi mili ya galat hai")
+        digest = hashlib.sha256(v.encode()).hexdigest()
+        if recent and claimed[0] == digest:
+            # Delete fail hua tha, wahi picture phir mili: dobara apply
+            # mat karo, sirf saaf karne ki koshish karo.
+            try:
+                async with _http_session().delete(url, timeout=aiohttp.ClientTimeout(total=10)) as r2:
+                    await r2.read()
+            except Exception:
+                pass
+            return None
+        _AVATAR_CLAIMED[str(gid)] = (digest, time.time())
+        try:
+            async with _http_session().delete(url, timeout=aiohttp.ClientTimeout(total=10)) as r2:
+                await r2.read()  # kaam ho gaya, Firebase se hata do
+        except Exception:
+            pass
+        return v
 
 
 async def _find_member(g, username, uid):
@@ -2538,10 +2566,17 @@ async def _server_exec(t, d, reqid=""):
                 if rest.lower() in ("", "reset"):
                     payload["avatar"] = None
                 elif rest == "fb:upload":  # dashboard se gallery upload
-                    payload["avatar"] = await _avatar_from_firebase(gid)
+                    uri = await _avatar_from_firebase(gid)
+                    if uri is None:
+                        # Poller pehle hi apply kar chuka: ye success hai,
+                        # error nahi, aur dobara PATCH bhi nahi.
+                        payload = None
+                    else:
+                        payload["avatar"] = uri
                 else:
                     payload["avatar"] = await _fetch_image_data_uri(rest)
-            await bot.http.request(discord.http.Route("PATCH", "/guilds/{guild_id}/members/@me", guild_id=g.id), json=payload)
+            if payload is not None:
+                await bot.http.request(discord.http.Route("PATCH", "/guilds/{guild_id}/members/@me", guild_id=g.id), json=payload)
         elif cmd in ("timeout", "untimeout", "kick", "ban", "unban", "block", "unblock", "dmuser"):
             username, uid, reason, extra = arg(1), arg(2), arg(3), arg(4)
             if uid and not uid.isdigit():
@@ -3173,6 +3208,8 @@ async def _avatar_queue_poller():
                     uri = await _avatar_from_firebase(str(g.id))
                 except Exception:
                     continue
+                if uri is None:
+                    continue  # command route pehle hi apply kar chuka
                 try:
                     await bot.http.request(discord.http.Route(
                         "PATCH", "/guilds/{guild_id}/members/@me", guild_id=g.id),
