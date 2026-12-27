@@ -70,7 +70,8 @@ function magicOk(contentType, first16) {
 var SOCIAL_HOSTS = {
   facebook: "facebook.com",
   instagram: "instagram.com",
-  snapchat: "snapchat.com"
+  snapchat: "snapchat.com",
+  whatsapp: "wa.me"
 };
 function validSocialUrl(network, value) {
   if (value === "") return true;
@@ -662,9 +663,10 @@ async function publicBootstrap(env, request) {
       club_code: s["site.club_code"] || ""
     },
     social: {
-      facebook: s["social.facebook"] || "",
-      instagram: s["social.instagram"] || "",
-      snapchat: s["social.snapchat"] || ""
+      facebook: s["social.facebook_on"] === false ? "" : s["social.facebook"] || "",
+      instagram: s["social.instagram_on"] === false ? "" : s["social.instagram"] || "",
+      snapchat: s["social.snapchat_on"] === false ? "" : s["social.snapchat"] || "",
+      whatsapp: s["social.whatsapp_on"] === true ? s["social.whatsapp"] || "" : ""
     },
     announcements: anns,
     spotlight: menu.home ? {
@@ -676,7 +678,7 @@ async function publicBootstrap(env, request) {
     } : { name: "", description: "", image_url: "", media: null, video: null },
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v12",
+    app_version: "2026-12-27-layout-v19",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1350,7 +1352,7 @@ async function userRegister(env, request) {
   const codeHash = await hmacHex(env.SESSION_SECRET, "register:" + email + ":" + code);
   await env.DB.prepare("DELETE FROM pending_registrations WHERE lower(email) = lower(?1) OR lower(username) = lower(?2)").bind(email, username).run();
   await env.DB.prepare("INSERT INTO pending_registrations (id, username, email, password_hash, code_hash, expires_at, attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)").bind(uuid(), username, email, await hashUserPassword(password), codeHash, nowSec() + 600, nowSec()).run();
-  await sendResetEmail(env, email, code);
+  await sendResetEmail(env, email, code, "register");
   return json({ ok: true, needs_code: true, message: "We sent a 6-digit code to your email. Enter it to finish registration." }, 200, NO_STORE);
 }
 async function userLogin(env, request) {
@@ -1420,7 +1422,7 @@ async function userPhoto(env, request) {
   await env.DB.prepare("UPDATE users SET photo_data = ?2, updated_at = ?3 WHERE id = ?1").bind(user.id, photo, nowSec()).run();
   return json({ ok: true, photo }, 200, NO_STORE);
 }
-async function sendResetEmail(env, email, code) {
+async function sendResetEmail(env, email, code, kind = "reset") {
   if (!env.BREVO_API_KEY || !env.EMAIL_FROM) return false;
   try {
     const r = await fetch("https://api.brevo.com/v3/smtp/email", {
@@ -1429,8 +1431,8 @@ async function sendResetEmail(env, email, code) {
       body: JSON.stringify({
         sender: { email: env.EMAIL_FROM, name: "410 JUTTDONTCARE" },
         to: [{ email }],
-        subject: "Your password reset code",
-        textContent: `Your 410 JUTTDONTCARE password reset code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`
+        subject: kind === "register" ? "Your registration verification code" : "Your password reset code",
+        textContent: kind === "register" ? `Welcome to 410 JUTTDONTCARE. Your registration verification code is ${code}. Enter it to finish creating your account. It expires in 10 minutes.` : `Your 410 JUTTDONTCARE password reset code is ${code}. Enter it to set a new password. It expires in 10 minutes. If you did not request this, ignore this email.`
       })
     });
     return r.ok;
@@ -1634,6 +1636,11 @@ async function adminSettingsGet(env, settings) {
       "social.facebook": settings["social.facebook"] || "",
       "social.instagram": settings["social.instagram"] || "",
       "social.snapchat": settings["social.snapchat"] || "",
+      "social.whatsapp": settings["social.whatsapp"] || "",
+      "social.facebook_on": settings["social.facebook_on"] !== false,
+      "social.instagram_on": settings["social.instagram_on"] !== false,
+      "social.snapchat_on": settings["social.snapchat_on"] !== false,
+      "social.whatsapp_on": settings["social.whatsapp_on"] === true,
       "support.categories": settings["support.categories"] || [],
       menu: menuOf(settings),
       caps
@@ -1649,8 +1656,10 @@ async function adminSettingsPut(env, request, settings) {
       if (typeof value !== "string" || value.length > STRING_SETTINGS[key]) return err(400, "invalid_setting", `Invalid value for ${key}.`);
     } else if (key.startsWith("social.")) {
       const network = key.slice(7);
-      if (!["facebook", "instagram", "snapchat"].includes(network) || typeof value !== "string" || !validSocialUrl(network, value.trim())) {
-        return err(400, "invalid_social", `${network} link must be an https ${network}.com URL, or empty to hide the icon.`);
+      if (network.endsWith("_on")) {
+        if (typeof value !== "boolean") return err(400, "invalid_social", "Social on/off must be true or false.");
+      } else if (!["facebook", "instagram", "snapchat", "whatsapp"].includes(network) || typeof value !== "string" || !validSocialUrl(network, value.trim())) {
+        return err(400, "invalid_social", `${network} link must be a valid https ${network} URL, or empty to hide the icon.`);
       }
     } else if (key === "support.categories") {
       if (!Array.isArray(value) || value.length === 0 || value.length > 10 || value.some((c) => typeof c !== "string" || !c.trim() || c.length > 60)) {
@@ -1667,7 +1676,7 @@ async function adminSettingsPut(env, request, settings) {
   const changed = [];
   for (const [key, value] of Object.entries(updates)) {
     const isPublic = !key.startsWith("caps.");
-    await setSetting(env, key, key.startsWith("social.") ? value.trim() : value, isPublic);
+    await setSetting(env, key, key.startsWith("social.") && typeof value === "string" ? value.trim() : value, isPublic);
     changed.push(key);
   }
   if (changed.length) {
