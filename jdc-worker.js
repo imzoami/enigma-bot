@@ -178,7 +178,7 @@ function isBlockedTopic(text) {
 function smartLocalReply(text, settings = {}) {
   const t = String(text || "").toLowerCase();
   const urduScript = /[\u0600-\u06FF]/.test(String(text || ""));
-  const urdu = urduScript || /\b(kese|kaise|kahan|kya|hai|mera|meri|nahi|karna|chahiye|batao|video upload)\b/.test(t);
+  const urdu = urduScript || /\b(kese|kaise|kaisay|kahan|karun|karoon|batao|hai|kya|hai|mera|meri|nahi|karna|chahiye|batao|video upload)\b/.test(t);
   const code = settings["site.club_code"] || "";
   if (urduScript && /(ویڈیو|اپلوڈ|بھیج)/.test(String(text || ""))) {
     return "\u0648\u06CC\u0688\u06CC\u0648\u0632 \u0635\u0641\u062D\u06D2 \u067E\u0631 \u062C\u0627\u0626\u06CC\u06BA\u060C \u0639\u0646\u0648\u0627\u0646 \u0644\u06A9\u06BE\u06CC\u06BA\u060C \u0648\u06CC\u0688\u06CC\u0648 \u0645\u0646\u062A\u062E\u0628 \u06A9\u0631\u06CC\u06BA\u060C \u062A\u0635\u062F\u06CC\u0642 \u0645\u06A9\u0645\u0644 \u06A9\u0631 \u06A9\u06D2 \u0627\u067E\u0644\u0648\u0688 \u062F\u0628\u0627\u0626\u06CC\u06BA\u06D4\n\u0648\u06CC\u0688\u06CC\u0648 \u0627\u06CC\u0688\u0645\u0646 \u06A9\u06CC \u0645\u0646\u0638\u0648\u0631\u06CC \u06A9\u06D2 \u0628\u0639\u062F \u0639\u0648\u0627\u0645\u06CC \u0646\u0638\u0631 \u0622\u0626\u06D2 \u06AF\u06CC\u06D4";
@@ -808,7 +808,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v58",
+    app_version: "2026-12-27-layout-v59",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
