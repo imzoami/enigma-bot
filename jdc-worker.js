@@ -209,6 +209,8 @@ async function aiReply(env, userText, settings = {}) {
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
+  const sys="You are support auto-reply for 410 JUTTDONTCARE Ludo Star club website. Reply same language/script as visitor, max 2 short lines, only website facts: "+WEBSITE_FACTS+" Never internal/backend/password. Never claim approved/resolved.";
+  if(env.AI){try{const r=await env.AI.run("@cf/zai-org/glm-4.7-flash",{messages:[{role:"system",content:sys},{role:"user",content:text}],max_tokens:1200});const reply=String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();if(reply)return reply.split(/\n+/).slice(0,2).join("\n").slice(0,500);}catch(e){}}
   if (!env.OPENAI_API_KEY || !String(env.OPENAI_API_KEY).trim()) return local || AI_FALLBACK;
   const model = env.OPENAI_MODEL || "gpt-4o-mini";
   const clubCode = settings["site.club_code"] || "";
@@ -802,7 +804,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v56",
+    app_version: "2026-12-27-layout-v57",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
