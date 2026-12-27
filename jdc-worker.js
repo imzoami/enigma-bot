@@ -728,7 +728,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v37",
+    app_version: "2026-12-27-layout-v38",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -746,7 +746,8 @@ async function publicVideos(env, url) {
     cursor = url.searchParams.get("cursor") ? JSON.parse(atob(url.searchParams.get("cursor"))) : null;
   } catch {
   }
-  let sql = `SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE status = 'approved'`;
+  await ensureVideoVisibility(env);
+  let sql = `SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE status = 'approved' AND is_public = 1`;
   const binds = [];
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
     sql += " AND video_date = ?";
@@ -772,8 +773,9 @@ async function publicVideos(env, url) {
 async function publicVideo(env, id) {
   const s = await loadSettings(env);
   if (!menuOf(s).videos) return err(403, "videos_closed", MSG.uploadsClosed);
+  await ensureVideoVisibility(env);
   const v = await env.DB.prepare(
-    "SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE id = ?1 AND status = 'approved'"
+    "SELECT id, title, ludo_username, video_date, created_at FROM videos WHERE id = ?1 AND status = 'approved' AND is_public = 1"
   ).bind(id).first();
   if (!v) return err(404, "not_found", "Video not found.");
   return json({ video: { ...v, url: `/media/${v.id}` } }, 200, { "cache-control": "public, max-age=60" });
@@ -1254,7 +1256,24 @@ async function requireAdmin(env, request, mutation) {
   }
   return { settings: s };
 }
+
+async function ensureVideoVisibility(env) {
+  const { results } = await env.DB.prepare("PRAGMA table_info(videos)").all();
+  if (!results.some((r) => r.name === "is_public")) {
+    await env.DB.prepare("ALTER TABLE videos ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0").run();
+  }
+}
+async function adminVideoVisibility(env, request, id) {
+  await ensureVideoVisibility(env);
+  const body = await bodyJson(request);
+  const isPublic = body.is_public === true ? 1 : 0;
+  const row = await env.DB.prepare("UPDATE videos SET is_public = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'approved' RETURNING id").bind(id, isPublic, nowSec()).first();
+  if (!row) return err(404, "not_found", "Approved video not found.");
+  await activity(env, isPublic ? "video_shown" : "video_hidden", "video", id);
+  return json({ ok: true, video_id: id, is_public: !!isPublic }, 200, NO_STORE);
+}
 async function adminVideos(env, url) {
+  await ensureVideoVisibility(env);
   const status = url.searchParams.get("status") || "pending";
   if (!["pending", "approved", "rejected", "uploading"].includes(status)) {
     return err(400, "invalid_status", "Invalid status.");
@@ -1266,7 +1285,7 @@ async function adminVideos(env, url) {
     }
   }
   const { results } = await env.DB.prepare(
-    `SELECT id, status, title, ludo_username, video_date, content_type, size_bytes, reject_reason, created_at, reviewed_at
+    `SELECT id, status, title, ludo_username, video_date, content_type, size_bytes, reject_reason, created_at, reviewed_at, is_public
      FROM videos WHERE status = ?1 ORDER BY created_at DESC LIMIT 20`
   ).bind(status).all();
   return json({ videos: results }, 200, NO_STORE);
@@ -1280,6 +1299,7 @@ async function adminPreview(env, id) {
   return new Response(null, { status: 302, headers: { location: url, ...NO_STORE } });
 }
 async function adminApprove(env, id) {
+  await ensureVideoVisibility(env);
   const v = await env.DB.prepare("SELECT * FROM videos WHERE id = ?1").bind(id).first();
   if (!v) return err(404, "not_found", "Video not found.");
   if (v.status === "approved") return json({ video_id: id, status: "approved" }, 200, NO_STORE);
@@ -1306,7 +1326,7 @@ async function adminApprove(env, id) {
     await b2Copy(cfg, v.pending_key, approvedKey);
     const head = await b2Head(cfg, approvedKey);
     await env.DB.prepare(
-      `UPDATE videos SET status = 'approved', approved_key = ?2, approved_etag = ?3,
+      `UPDATE videos SET status = 'approved', is_public = 0, approved_key = ?2, approved_etag = ?3,
          size_bytes = ?4, reviewed_at = ?5, updated_at = ?5 WHERE id = ?1 AND status = 'approving'`
     ).bind(id, approvedKey, head ? head.etag : v.pending_etag, head ? head.size : v.size_bytes, nowSec()).run();
   } catch (e) {
@@ -1892,11 +1912,13 @@ async function getChunk(env, video, chunkIndex, caps) {
   return bytes;
 }
 async function mediaRoute(env, request, id) {
+  await ensureVideoVisibility(env);
   const video = await env.DB.prepare(
     "SELECT * FROM videos WHERE id = ?1 AND status = 'approved'"
   ).bind(id).first();
   if (!video || !video.approved_key) return err(404, "not_found", "Video not found.");
   const s = await loadSettings(env);
+  if (!video.is_public && s["spotlight.video_id"] !== id) return err(404, "not_found", "Video not found.");
   const caps = capsOf(s);
   const size = video.size_bytes;
   const baseHeaders = {
@@ -2221,6 +2243,8 @@ var index_default = {
         }
         if (path === "/api/admin/me" && method === "GET") return json({ ok: true }, 200, NO_STORE);
         if (path === "/api/admin/videos" && method === "GET") return await adminVideos(env, url);
+        m = /^\/api\/admin\/videos\/([\w-]+)\/visibility$/.exec(path);
+        if (m && method === "POST") return await adminVideoVisibility(env, request, m[1]);
         m = /^\/api\/admin\/videos\/([\w-]+)\/(preview|approve|reject|delete)$/.exec(path);
         if (m) {
           if (m[2] === "preview" && method === "GET") return await adminPreview(env, m[1]);
