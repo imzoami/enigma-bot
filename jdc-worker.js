@@ -676,7 +676,7 @@ async function publicBootstrap(env, request) {
     } : { name: "", description: "", image_url: "", media: null, video: null },
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-login-v10",
+    app_version: "2026-12-27-layout-v12",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
