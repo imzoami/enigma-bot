@@ -637,6 +637,42 @@ async function cleanupExpiredUploads(env, limit = 5) {
   }
   return removed;
 }
+async function ensureTeamsTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tournament_teams (id TEXT PRIMARY KEY, serial INTEGER NOT NULL UNIQUE, club_name TEXT NOT NULL, club_code TEXT NOT NULL, club_level TEXT, country TEXT, players_json TEXT NOT NULL, edit_code_hash TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`).run();
+}
+async function listTeams(env) {
+  await ensureTeamsTable(env);
+  const { results } = await env.DB.prepare("SELECT serial,club_name,club_code,club_level,country,players_json,created_at FROM tournament_teams ORDER BY serial ASC").all();
+  return results.map((r) => ({ serial: r.serial, name: r.club_name, code: r.club_code, level: r.club_level, country: r.country, players: JSON.parse(r.players_json || "[]"), created_at: r.created_at }));
+}
+async function registerTeam(env, request) {
+  const st = await loadSettings(env);
+  if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
+  const b = await request.json().catch(() => ({}));
+  const club = String(b.club || "").trim().slice(0, 80), code = String(b.code || "").trim().slice(0, 30);
+  if (!club || !code) return err(400, "invalid_team", "Club name and club code are required.");
+  await ensureTeamsTable(env);
+  const id = crypto.randomUUID();
+  const edit = "TEAM-" + Math.random().toString(36).slice(2, 8).toUpperCase();
+  const hash = await sha256Hex(edit + (env.TICKET_PEPPER || ""));
+  const row = await env.DB.prepare("SELECT COALESCE(MAX(serial),0)+1 AS n FROM tournament_teams").first();
+  const serial = row.n;
+  const now = nowSec();
+  await env.DB.prepare("INSERT INTO tournament_teams (id,serial,club_name,club_code,club_level,country,players_json,edit_code_hash,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)").bind(id, serial, club, code, String(b.level || "").slice(0, 30), String(b.country || "").slice(0, 60), JSON.stringify(b.players || []).slice(0, 2e3), hash, now).run();
+  return json({ ok: true, serial, edit_code: edit }, 201, NO_STORE);
+}
+async function editTeam(env, request, serial, admin = false) {
+  const b = await request.json().catch(() => ({}));
+  await ensureTeamsTable(env);
+  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE serial=?1").bind(Number(serial)).first();
+  if (!row) return err(404, "not_found", "Team not found.");
+  if (!admin) {
+    const hash = await sha256Hex(String(b.edit_code || "") + (env.TICKET_PEPPER || ""));
+    if (hash !== row.edit_code_hash) return err(403, "invalid_edit_code", "Edit code is incorrect. You can edit only your own team.");
+  }
+  await env.DB.prepare("UPDATE tournament_teams SET club_name=?1,club_code=?2,club_level=?3,country=?4,players_json=?5,updated_at=?6 WHERE serial=?7").bind(String(b.club || row.club_name).slice(0, 80), String(b.code || row.club_code).slice(0, 30), String(b.level ?? row.club_level ?? "").slice(0, 30), String(b.country ?? row.country ?? "").slice(0, 60), JSON.stringify(b.players || JSON.parse(row.players_json || "[]")).slice(0, 2e3), nowSec(), Number(serial)).run();
+  return json({ ok: true }, 200, NO_STORE);
+}
 async function publicMenu(env) {
   const s = await loadSettings(env);
   return json({ menu: menuOf(s), settings_version: Number(s["settings_version"]) || 1 }, 200, NO_STORE);
@@ -678,9 +714,9 @@ async function publicBootstrap(env, request) {
       video: s["spotlight.file_key"] ? null : spotlightVideo
     } : { name: "", description: "", image_url: "", media: null, video: null },
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
-    tournament: menu.tournament ? s["tournament.data"] || null : null,
+    tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v27",
+    app_version: "2026-12-27-layout-v28",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -2123,6 +2159,9 @@ var index_default = {
       if (path === "/api/user/reset-with-code" && method === "POST") return await userResetWithCode(env, request);
       if (path === "/api/user/photo" && (method === "POST" || method === "DELETE")) return await userPhoto(env, request);
       if (path === "/api/user/logout" && method === "POST") return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
+      if (path === "/api/tournament/teams" && method === "POST") return await registerTeam(env, request);
+      m = /^\/api\/tournament\/teams\/(\d+)\/edit$/.exec(path);
+      if (m && method === "POST") return await editTeam(env, request, m[1], false);
       if (path === "/api/tickets" && method === "POST") return await createTicket(env, request, "support");
       if (path === "/api/support-us/tickets" && method === "POST") return await createTicket(env, request, "portal");
       if (path === "/api/tickets/status" && method === "GET") return await ticketStatus(env, request, url);
@@ -2170,6 +2209,8 @@ var index_default = {
         if (path === "/api/admin/spotlight/upload/start" && method === "POST") return await spotlightUploadStart(env, request, s);
         if (path === "/api/admin/spotlight/upload/complete" && method === "POST") return await spotlightUploadComplete(env, request);
         if (path === "/api/admin/spotlight/file" && method === "DELETE") return await spotlightFileDelete(env);
+        m = /^\/api\/admin\/teams\/(\d+)\/edit$/.exec(path);
+        if (m && method === "POST") return await editTeam(env, request, m[1], true);
         if (path === "/api/admin/activity" && method === "GET") return await adminActivityList(env);
         if (path === "/api/admin/cleanup" && method === "POST") return await adminCleanup(env);
         return err(404, "not_found", "Not found.");
