@@ -728,7 +728,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v34",
+    app_version: "2026-12-27-layout-v35",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1181,8 +1181,6 @@ async function ticketFollowUp(env, request) {
 }
 async function adminLogin(env, request) {
   const body = await bodyJson(request);
-  const vfy = await verifyTurnstile(env, request, body.turnstile_token, "admin-login");
-  if (!vfy.ok) return err(403, "turnstile_failed", vfy.reason);
   const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
   const scope = await ipScope(env, request);
   const failures = await counterValue(env, windowKey, "login_failures", scope);
@@ -1190,7 +1188,8 @@ async function adminLogin(env, request) {
   if (failures >= 5 || globalFailures >= 50) {
     return err(429, "rate_limited", "Too many failed attempts. Please try again later.");
   }
-  const ok = typeof body.password === "string" && await verifyPassword(env, body.password);
+  const preSettings = await loadSettings(env);
+  const ok = typeof body.password === "string" && await verifyAdminPassword(env, preSettings, body.password);
   if (!ok) {
     await reserveCounter(env, windowKey, "login_failures", scope, 1e6);
     await reserveCounter(env, windowKey, "login_failures", "global", 1e6);
@@ -1205,6 +1204,32 @@ async function adminLogin(env, request) {
   const res = json({ ok: true }, 200, NO_STORE);
   res.headers.append("set-cookie", sessionCookie(token));
   res.headers.append("set-cookie", csrfCookie(csrf));
+  return res;
+}
+
+async function verifyAdminPassword(env, settings, password) {
+  const dh = settings && settings["admin.password_hash"];
+  if (dh) return await verifyUserPassword(password, dh);
+  if (env.ADMIN_PASSWORD) {
+    const a = await hmacHex(env.ADMIN_PEPPER || "jdc-admin", password);
+    const b = await hmacHex(env.ADMIN_PEPPER || "jdc-admin", env.ADMIN_PASSWORD);
+    return timingSafeEqual(a, b);
+  }
+  return await verifyPassword(env, password);
+}
+async function adminChangePassword(env, request, settings) {
+  const body = await bodyJson(request);
+  const current = typeof body.current_password === "string" ? body.current_password : "";
+  const nw = typeof body.new_password === "string" ? body.new_password : "";
+  const cf = typeof body.confirm_password === "string" ? body.confirm_password : "";
+  if (nw.length < 10) return err(400, "weak_password", "New password must be at least 10 characters.");
+  if (nw !== cf) return err(400, "password_mismatch", "New password and confirm password do not match.");
+  if (!await verifyAdminPassword(env, settings, current)) return err(401, "invalid_current", "Current password is incorrect.");
+  await setSetting(env, "admin.password_hash", await hashUserPassword(nw), false);
+  await setSetting(env, "admin.session_version", (Number(settings["admin.session_version"]) || 1) + 1, false);
+  await activity(env, "admin_password_changed");
+  const res = json({ ok: true, message: "Password changed. Please log in again." }, 200, NO_STORE);
+  for (const c of clearCookies) res.headers.append("set-cookie", c);
   return res;
 }
 async function requireAdmin(env, request, mutation) {
@@ -2214,6 +2239,7 @@ var index_default = {
         if (m && method === "PATCH") return await adminTicketPatch(env, request, m[1]);
         if (m && method === "DELETE") return await adminTicketDelete(env, m[1]);
         if (path === "/api/admin/menu" && method === "PUT") return await adminMenu(env, request, s);
+        if (path === "/api/admin/change-password" && method === "POST") return await adminChangePassword(env, request, s);
         if (path === "/api/admin/settings" && method === "GET") return await adminSettingsGet(env, s);
         if (path === "/api/admin/settings" && method === "PUT") return await adminSettingsPut(env, request, s);
         if (path === "/api/admin/announcements" && (method === "GET" || method === "POST")) return await adminAnnouncements(env, request, null);
