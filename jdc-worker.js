@@ -639,50 +639,124 @@ async function cleanupExpiredUploads(env, limit = 5) {
 }
 async function ensureTeamsTable(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tournament_teams (id TEXT PRIMARY KEY, serial INTEGER NOT NULL UNIQUE, club_name TEXT NOT NULL, club_code TEXT NOT NULL, club_level TEXT, country TEXT, players_json TEXT NOT NULL, edit_code_hash TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`).run();
+  for (const col of ["owner_user_id TEXT", "edit_count INTEGER NOT NULL DEFAULT 0"]) {
+    try {
+      await env.DB.prepare(`ALTER TABLE tournament_teams ADD COLUMN ${col}`).run();
+    } catch {
+    }
+  }
+  await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS tournament_teams_owner ON tournament_teams (owner_user_id) WHERE owner_user_id IS NOT NULL").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS tournament_team_history (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, snapshot_json TEXT NOT NULL, edited_by TEXT NOT NULL, created_at INTEGER NOT NULL)").run();
 }
+function safePlayers(text) {
+  try {
+    const p = JSON.parse(text || "[]");
+    return Array.isArray(p) ? p : [];
+  } catch {
+    return [];
+  }
+}
+var teamView = (r) => ({ serial: r.serial, name: r.club_name, code: r.club_code, level: r.club_level, country: r.country, players: safePlayers(r.players_json), created_at: r.created_at });
 async function listTeams(env) {
   await ensureTeamsTable(env);
-  const { results } = await env.DB.prepare("SELECT serial,club_name,club_code,club_level,country,players_json,created_at FROM tournament_teams ORDER BY serial ASC").all();
-  return results.map((r) => ({ serial: r.serial, name: r.club_name, code: r.club_code, level: r.club_level, country: r.country, players: JSON.parse(r.players_json || "[]"), created_at: r.created_at }));
+  const { results } = await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial ASC").all();
+  return results.map(teamView);
+}
+var idKey = (v) => String(v ?? "").toLowerCase().replace(/\s+/g, "");
+function readTeam(b) {
+  const text = (v, max) => cleanStr(v, max);
+  const players = (Array.isArray(b.players) ? b.players.slice(0, 4) : []).map((p) => ({ name: text(p && p.name, 60), code: text(p && p.code, 30) }));
+  const team = { club: text(b.club, 80), code: text(b.code, 30), level: text(b.level, 30), country: text(b.country, 60), players };
+  if (!idKey(team.club) || !idKey(team.code)) return { error: err(400, "invalid_team", "Club name and club code are required.") };
+  if (players.length !== 4 || players.some((p) => !p.name || !idKey(p.code))) return { error: err(400, "invalid_players", "Please enter the ID name and ID code for all 4 players.") };
+  if (new Set(players.map((p) => idKey(p.code))).size !== 4) return { error: err(400, "duplicate_player", "The same player ID cannot be used twice in one team.") };
+  return { team };
+}
+var SQL_KEY = (x) => `replace(lower(${x}), ' ', '')`;
+// True when another team already uses this club code (?1) or any of the player IDs (?2..?5). ?6 = id of the team being saved.
+var TEAM_CONFLICT = `EXISTS (SELECT 1 FROM tournament_teams t WHERE t.id <> ?6 AND (${SQL_KEY("t.club_code")} = ?1 OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.players_json) THEN t.players_json ELSE '[]' END) p WHERE ${SQL_KEY("json_extract(p.value, '$.code')")} IN (?2, ?3, ?4, ?5))))`;
+var teamKeys = (team, id) => [idKey(team.code), ...team.players.map((p) => idKey(p.code)), id];
+var alreadyRegistered = () => err(409, "already_registered", "Already registered: this club code or player ID belongs to another team.");
+async function currentUser(env, request) {
+  await ensureUsersTable(env);
+  const data = await readUserSession(env, parseCookies(request).jdc_user);
+  if (!data) return null;
+  const user = await env.DB.prepare("SELECT id, username, session_version FROM users WHERE id = ?1").bind(data.uid).first();
+  return user && user.session_version === data.ver ? user : null;
+}
+var loginNeeded = () => err(401, "not_logged_in", "Please log in first.");
+async function myTeam(env, request) {
+  const user = await currentUser(env, request);
+  if (!user) return loginNeeded();
+  await ensureTeamsTable(env);
+  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
+  return json({ team: row ? { ...teamView(row), can_edit: row.edit_count < 1 } : null }, 200, NO_STORE);
 }
 async function registerTeam(env, request) {
   const st = await loadSettings(env);
   if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
-  const b = await request.json().catch(() => ({}));
-  const club = String(b.club || "").trim().slice(0, 80), code = String(b.code || "").trim().slice(0, 30);
-  if (!club || !code) return err(400, "invalid_team", "Club name and club code are required.");
+  const user = await currentUser(env, request);
+  if (!user) return loginNeeded();
+  const { team, error } = readTeam(await bodyJson(request));
+  if (error) return error;
   await ensureTeamsTable(env);
-  const id = crypto.randomUUID();
-  const edit = "TEAM-" + Math.random().toString(36).slice(2, 8).toUpperCase();
-  const hash = await sha256Hex(edit + (env.TICKET_PEPPER || ""));
-  const row = await env.DB.prepare("SELECT COALESCE(MAX(serial),0)+1 AS n FROM tournament_teams").first();
-  const serial = row.n;
+  const mine = () => env.DB.prepare("SELECT serial FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
+  if (await mine()) return err(409, "already_registered", "You have already registered a team.");
+  const id = uuid();
   const now = nowSec();
-  await env.DB.prepare("INSERT INTO tournament_teams (id,serial,club_name,club_code,club_level,country,players_json,edit_code_hash,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)").bind(id, serial, club, code, String(b.level || "").slice(0, 30), String(b.country || "").slice(0, 60), JSON.stringify(b.players || []).slice(0, 2e3), hash, now).run();
-  return json({ ok: true, serial, edit_code: edit }, 201, NO_STORE);
+  const row = await env.DB.prepare(
+    `INSERT INTO tournament_teams (id, serial, club_name, club_code, club_level, country, players_json, edit_code_hash, owner_user_id, edit_count, created_at, updated_at)
+     SELECT ?6, (SELECT COALESCE(MAX(serial), 0) + 1 FROM tournament_teams), ?7, ?8, ?9, ?10, ?11, '', ?12, 0, ?13, ?13
+     WHERE NOT ${TEAM_CONFLICT}
+     RETURNING serial`
+  ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user.id, now).first();
+  if (!row) return alreadyRegistered();
+  return json({ ok: true, serial: row.serial }, 201, NO_STORE);
 }
 async function editTeam(env, request, serial, admin = false) {
-  const b = await request.json().catch(() => ({}));
-  await ensureTeamsTable(env);
-  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE serial=?1").bind(Number(serial)).first();
-  if (!row) return err(404, "not_found", "Team not found.");
+  let user = null;
   if (!admin) {
-    const hash = await sha256Hex(String(b.edit_code || "") + (env.TICKET_PEPPER || ""));
-    if (hash !== row.edit_code_hash) return err(403, "invalid_edit_code", "Edit code is incorrect. You can edit only your own team.");
+    const st = await loadSettings(env);
+    if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
+    user = await currentUser(env, request);
+    if (!user) return loginNeeded();
   }
-  await env.DB.prepare("UPDATE tournament_teams SET club_name=?1,club_code=?2,club_level=?3,country=?4,players_json=?5,updated_at=?6 WHERE serial=?7").bind(String(b.club || row.club_name).slice(0, 80), String(b.code || row.club_code).slice(0, 30), String(b.level ?? row.club_level ?? "").slice(0, 30), String(b.country ?? row.country ?? "").slice(0, 60), JSON.stringify(b.players || JSON.parse(row.players_json || "[]")).slice(0, 2e3), nowSec(), Number(serial)).run();
+  await ensureTeamsTable(env);
+  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE serial = ?1").bind(Number(serial)).first();
+  if (!row) return err(404, "not_found", "Team not found.");
+  if (!admin && row.owner_user_id !== user.id) return err(403, "not_your_team", "You can edit only your own team.");
+  if (!admin && row.edit_count >= 1) return err(403, "edit_used", "You have already used your one edit. Please contact the admin.");
+  const { team, error } = readTeam(await bodyJson(request));
+  if (error) return error;
+  const now = nowSec();
+  const by = admin ? "admin" : user.username;
+  const allowed = `id = ?6 AND (${admin ? "1" : "edit_count < 1"}) AND NOT ${TEAM_CONFLICT}`;
+  const keys = teamKeys(team, row.id);
+  const [, updated] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO tournament_team_history (id, team_id, snapshot_json, edited_by, created_at)
+       SELECT ?7, ?6, ?8, ?9, ?10 FROM tournament_teams WHERE ${allowed}`
+    ).bind(...keys, uuid(), JSON.stringify(teamView(row)), by, now),
+    env.DB.prepare(
+      `UPDATE tournament_teams SET club_name = ?7, club_code = ?8, club_level = ?9, country = ?10, players_json = ?11, updated_at = ?12, edit_count = edit_count + ?13 WHERE ${allowed}`
+    ).bind(...keys, team.club, team.code, team.level, team.country, JSON.stringify(team.players), now, admin ? 0 : 1)
+  ]);
+  if (!updated.meta.changes) return alreadyRegistered();
   return json({ ok: true }, 200, NO_STORE);
 }
-async function deleteTeam(env, request, serial, admin = false) {
-  const b = await request.json().catch(() => ({}));
+async function teamHistory(env, serial) {
   await ensureTeamsTable(env);
-  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE serial=?1").bind(Number(serial)).first();
+  const row = await env.DB.prepare("SELECT id FROM tournament_teams WHERE serial = ?1").bind(Number(serial)).first();
   if (!row) return err(404, "not_found", "Team not found.");
-  if (!admin) {
-    const hash = await sha256Hex(String(b.edit_code || "") + (env.TICKET_PEPPER || ""));
-    if (hash !== row.edit_code_hash) return err(403, "invalid_edit_code", "Edit code is incorrect. You can delete only your own team.");
-  }
-  await env.DB.prepare("DELETE FROM tournament_teams WHERE serial=?1").bind(Number(serial)).run();
+  const { results } = await env.DB.prepare("SELECT snapshot_json, edited_by, created_at FROM tournament_team_history WHERE team_id = ?1 ORDER BY created_at DESC, rowid DESC").bind(row.id).all();
+  return json({ history: results.map((h) => ({ team: JSON.parse(h.snapshot_json), edited_by: h.edited_by, at: h.created_at })) }, 200, NO_STORE);
+}
+async function deleteTeam(env, serial) {
+  await ensureTeamsTable(env);
+  const row = await env.DB.prepare("SELECT id FROM tournament_teams WHERE serial = ?1").bind(Number(serial)).first();
+  if (!row) return err(404, "not_found", "Team not found.");
+  await env.DB.prepare("DELETE FROM tournament_team_history WHERE team_id = ?1").bind(row.id).run();
+  await env.DB.prepare("DELETE FROM tournament_teams WHERE id = ?1").bind(row.id).run();
   return json({ ok: true }, 200, NO_STORE);
 }
 async function publicMenu(env) {
@@ -728,14 +802,14 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v40",
+    app_version: "2026-12-27-layout-v43",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
   if (request.headers.get("if-none-match") === etag) {
-    return new Response(null, { status: 304, headers: { etag, "cache-control": "public, max-age=60" } });
+    return new Response(null, { status: 304, headers: { etag, "cache-control": "no-cache" } });
   }
-  return json(payload, 200, { "cache-control": "public, max-age=60", etag });
+  return json(payload, 200, { "cache-control": "no-cache", etag });
 }
 async function publicVideos(env, url) {
   const s = await loadSettings(env);
@@ -1137,7 +1211,7 @@ async function ticketStatus(env, request, url) {
   const caps = capsOf(s);
   const hourWindow = `${utcDay()}:${Math.floor(nowSec() / 3600)}`;
   const scope = await ipScope(env, request);
-  if (!await reserveCounter(env, hourWindow, "ticket_status_checks", scope, caps["caps.ticket_status_per_ip_hour"])) {
+  if (!await reserveCounter(env, hourWindow, url.searchParams.get("chat") ? "ticket_chat_checks" : "ticket_status_checks", scope, url.searchParams.get("chat") ? 240 : caps["caps.ticket_status_per_ip_hour"])) {
     return err(429, "rate_limited", "Too many checks. Please try again later.");
   }
   const code = normalizeTicketCode(url.searchParams.get("code") || "");
@@ -1187,7 +1261,7 @@ async function adminLogin(env, request) {
   const scope = await ipScope(env, request);
   const failures = await counterValue(env, windowKey, "login_failures", scope);
   const globalFailures = await counterValue(env, windowKey, "login_failures", "global");
-  if (failures >= 5 || globalFailures >= 50) {
+  if (failures >= 5 || globalFailures >= 500) {
     return err(429, "rate_limited", "Too many failed attempts. Please try again later.");
   }
   const preSettings = await loadSettings(env);
@@ -1447,7 +1521,7 @@ async function userRegister(env, request) {
   const codeHash = await hmacHex(env.SESSION_SECRET, "register:" + email + ":" + code);
   await env.DB.prepare("DELETE FROM pending_registrations WHERE lower(email) = lower(?1) OR lower(username) = lower(?2)").bind(email, username).run();
   await env.DB.prepare("INSERT INTO pending_registrations (id, username, email, password_hash, code_hash, expires_at, attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)").bind(uuid(), username, email, await hashUserPassword(password), codeHash, nowSec() + 600, nowSec()).run();
-  await sendResetEmail(env, email, code, "register");
+  if (!await sendResetEmail(env, email, code, "register")) return err(503, "email_failed", "We could not send the verification email. Please try again later.");
   return json({ ok: true, needs_code: true, message: "We sent a 6-digit code to your email. Enter it to finish registration." }, 200, NO_STORE);
 }
 async function userLogin(env, request) {
@@ -1483,6 +1557,9 @@ async function userResetPassword(env, request) {
   const current = String(body.current_password || "");
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
+  if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_change_pw", await ipScope(env, request), 10)) {
+    return err(429, "rate_limited", "Too many attempts. Please try again later.");
+  }
   const user = await env.DB.prepare("SELECT * FROM users WHERE lower(username) = lower(?1)").bind(username).first();
   if (!user || !await verifyUserPassword(current, user.password_hash)) {
     return err(401, "invalid_login", "Username or current password is incorrect.");
@@ -2218,11 +2295,10 @@ var index_default = {
       if (path === "/api/user/reset-with-code" && method === "POST") return await userResetWithCode(env, request);
       if (path === "/api/user/photo" && (method === "POST" || method === "DELETE")) return await userPhoto(env, request);
       if (path === "/api/user/logout" && method === "POST") return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
+      if (path === "/api/tournament/mine" && method === "GET") return await myTeam(env, request);
       if (path === "/api/tournament/teams" && method === "POST") return await registerTeam(env, request);
       m = /^\/api\/tournament\/teams\/(\d+)\/edit$/.exec(path);
       if (m && method === "POST") return await editTeam(env, request, m[1], false);
-      m = /^\/api\/tournament\/teams\/(\d+)\/delete$/.exec(path);
-      if (m && method === "POST") return await deleteTeam(env, request, m[1], false);
       if (path === "/api/tickets" && method === "POST") return await createTicket(env, request, "support");
       if (path === "/api/support-us/tickets" && method === "POST") return await createTicket(env, request, "portal");
       if (path === "/api/tickets/status" && method === "GET") return await ticketStatus(env, request, url);
@@ -2276,7 +2352,9 @@ var index_default = {
         m = /^\/api\/admin\/teams\/(\d+)\/edit$/.exec(path);
         if (m && method === "POST") return await editTeam(env, request, m[1], true);
         m = /^\/api\/admin\/teams\/(\d+)\/delete$/.exec(path);
-        if (m && method === "POST") return await deleteTeam(env, request, m[1], true);
+        if (m && method === "POST") return await deleteTeam(env, m[1]);
+        m = /^\/api\/admin\/teams\/(\d+)\/history$/.exec(path);
+        if (m && method === "GET") return await teamHistory(env, m[1]);
         if (path === "/api/admin/activity" && method === "GET") return await adminActivityList(env);
         if (path === "/api/admin/cleanup" && method === "POST") return await adminCleanup(env);
         return err(404, "not_found", "Not found.");
