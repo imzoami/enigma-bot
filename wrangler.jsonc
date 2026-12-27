@@ -3,6 +3,9 @@
   "main": "jdc-worker.js",
   "compatibility_date": "2026-12-25",
   "keep_vars": true,
+  "ai": {
+    "binding": "AI"
+  },
   "observability": {
     "enabled": true
   },
