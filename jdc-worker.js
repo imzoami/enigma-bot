@@ -802,7 +802,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v45",
+    app_version: "2026-12-27-layout-v46",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1262,8 +1262,8 @@ function parseAiAction(text){try{const m=String(text).match(/\{[\s\S]*\}/);const
 async function aiManagerCall(env,instruction){
  const system="You are AI Manager for a Ludo Star club website. Reply ONLY JSON: {\"summary\":\"...\",\"action\":{\"type\":\"tournament_update|announcement|support_reply|report_only|none\",\"data\":{}}}. tournament_update data may contain name,prize,rules(array),schedule(array of date,time,match),ranking(array of result Win/Loss,number,name). announcement data title,body. support_reply data text in visitor language. Never delete, publish video, change password/settings. Do not invent prize/rules if not given. Summary in same language/script as instruction.";
  let cfError="";
- if(env.AI){try{const r=await env.AI.run("@cf/meta/llama-3.1-8b-instruct",{messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700});const text=(r&&(r.response||r.result))||"";if(text)return {provider:"Cloudflare",...parseAiAction(text)};cfError="empty";}catch(e){cfError=String(e&&e.message||e);}}
- if(env.OPENAI_API_KEY){const r=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{authorization:`Bearer ${String(env.OPENAI_API_KEY).trim()}`,"content-type":"application/json"},body:JSON.stringify({model:env.OPENAI_MODEL||"gpt-5.4-mini",messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error("OpenAI fallback failed. Check the OpenAI key.");return {provider:"OpenAI",...parseAiAction(d.choices?.[0]?.message?.content||"")};}
+ if(env.AI){try{const r=await env.AI.run("@cf/zai-org/glm-4.7-flash",{messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700});const text=(r&&(r.response||r.result))||"";if(text)return {provider:"Cloudflare",...parseAiAction(text)};cfError="empty";}catch(e){cfError=String(e&&e.message||e);}}
+ if(env.OPENAI_API_KEY){const r=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{authorization:`Bearer ${String(env.OPENAI_API_KEY).trim()}`,"content-type":"application/json"},body:JSON.stringify({model:env.OPENAI_MODEL||"gpt-5.4-mini",messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error("Cloudflare AI failed ("+cfError.slice(0,120)+") and OpenAI fallback failed. Check the OpenAI key.");return {provider:"OpenAI",...parseAiAction(d.choices?.[0]?.message?.content||"")};}
  throw new Error(env.AI?"Cloudflare AI limit/error and OpenAI key is not connected. Website is still working.":"AI is not connected yet. Add Workers AI binding or OpenAI key. Website is still working.");
 }
 async function aiManagerGet(env){await ensureAiQueue(env);const {results}=await env.DB.prepare("SELECT * FROM ai_manager_queue ORDER BY created_at DESC LIMIT 30").all();return json({providers:{cloudflare:!!env.AI,openai:!!env.OPENAI_API_KEY},duplicates:await duplicateReport(env),queue:results.map(r=>({...r,action:JSON.parse(r.action_json||"{}")}))},200,NO_STORE);}
