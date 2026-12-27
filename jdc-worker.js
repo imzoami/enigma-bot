@@ -203,12 +203,16 @@ For joining problems, send a Club joining support ticket.`;
   if (/(approve|approval|pending|kab.*dikhe|public)/.test(t)) {
     return urdu ? "Upload ki hui video pehle private pending rehti hai.\nAdmin approve kare to Club Videos mein public dikhegi." : "Uploaded videos stay private while pending.\nAfter admin approval they appear in Club Videos.";
   }
+  if (/(registration|register|team.*add|join)/.test(t)) return urdu ? "Tournament menu mein Registration kholo, pehle login karo.\nClub/team name, code, country aur 4 players bhar kar Register dabao." : "Open Tournament > Registration and log in first.\nFill club/team name, code, country and 4 players, then tap Register.";
+  if (/(ranking|rank|win|loss)/.test(t)) return urdu ? "Ranking Tournament menu ke Ranking tab mein hai.\nWin wali teams upar aur Loss wali neeche dikhti hain." : "Ranking is in Tournament > Ranking.\nWin teams are above Loss teams.";
+  if (/(prize|inaam|gems)/.test(t)) return urdu ? "Prize Tournament menu ke Prize tab mein hai.\nWahan tournament name ke saath prize dikhega." : "Prize is in Tournament > Prize, with the tournament name.";
+  if (/(schedule|match.*kab|date|time)/.test(t)) return urdu ? "Schedule Tournament menu ke Schedule tab mein hai.\nMatch date aur time wahan update hoga." : "Schedule is in Tournament > Schedule with match date and time.";
   return null;
 }
 async function aiReply(env, userText, settings = {}) {
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
-  const local = smartLocalReply(text, settings);
+  const local = smartLocalReply(text, settings); if(local) return local;
   const sys="You are support auto-reply for 410 JUTTDONTCARE Ludo Star club website. Reply same language/script as visitor, max 2 short lines, only website facts: "+WEBSITE_FACTS+" Never internal/backend/password. Never claim approved/resolved.";
   if(env.AI){try{const r=await env.AI.run("@cf/zai-org/glm-4.7-flash",{messages:[{role:"system",content:sys},{role:"user",content:text}],max_tokens:1200});const reply=String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();if(reply)return reply.split(/\n+/).slice(0,2).join("\n").slice(0,500);}catch(e){}}
   if (!env.OPENAI_API_KEY || !String(env.OPENAI_API_KEY).trim()) return local || AI_FALLBACK;
@@ -804,7 +808,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v57",
+    app_version: "2026-12-27-layout-v58",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
