@@ -802,7 +802,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v44",
+    app_version: "2026-12-27-layout-v45",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1255,6 +1255,21 @@ async function ticketFollowUp(env, request) {
   const ai = await addAiReply(env, t.id, message, s);
   return json({ ok: true, status: "open", ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
 }
+
+async function ensureAiQueue(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_manager_queue (id TEXT PRIMARY KEY, source TEXT, instruction TEXT, provider TEXT, summary TEXT, action_json TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)").run();}
+async function duplicateReport(env){try{await ensureTeamsTable(env);const {results}=await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial").all();const seen=new Map(),out=[];for(const r of results){const keys=[["club code",r.club_code],...safePlayers(r.players_json).map(p=>["player ID",p.code])];for(const [kind,v] of keys){const k=kind+":"+idKey(v);if(!idKey(v))continue;if(seen.has(k))out.push(`Duplicate ${kind} ${v}: team #${seen.get(k)} and #${r.serial}`);else seen.set(k,r.serial);}if(safePlayers(r.players_json).length!==4)out.push(`Team #${r.serial} does not have 4 players.`);}return out;}catch{return[];}}
+function parseAiAction(text){try{const m=String(text).match(/\{[\s\S]*\}/);const j=JSON.parse(m?m[0]:text);const allowed=["tournament_update","announcement","support_reply","report_only","none"];if(!allowed.includes(j.action?.type))j.action={type:"report_only",data:{text:String(j.summary||text).slice(0,1000)}};return {summary:String(j.summary||"AI preview ready.").slice(0,1000),action:j.action};}catch{return {summary:String(text).slice(0,1000),action:{type:"report_only",data:{text:String(text).slice(0,1000)}}};}}
+async function aiManagerCall(env,instruction){
+ const system="You are AI Manager for a Ludo Star club website. Reply ONLY JSON: {\"summary\":\"...\",\"action\":{\"type\":\"tournament_update|announcement|support_reply|report_only|none\",\"data\":{}}}. tournament_update data may contain name,prize,rules(array),schedule(array of date,time,match),ranking(array of result Win/Loss,number,name). announcement data title,body. support_reply data text in visitor language. Never delete, publish video, change password/settings. Do not invent prize/rules if not given. Summary in same language/script as instruction.";
+ let cfError="";
+ if(env.AI){try{const r=await env.AI.run("@cf/meta/llama-3.1-8b-instruct",{messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700});const text=(r&&(r.response||r.result))||"";if(text)return {provider:"Cloudflare",...parseAiAction(text)};cfError="empty";}catch(e){cfError=String(e&&e.message||e);}}
+ if(env.OPENAI_API_KEY){const r=await fetch("https://api.openai.com/v1/chat/completions",{method:"POST",headers:{authorization:`Bearer ${String(env.OPENAI_API_KEY).trim()}`,"content-type":"application/json"},body:JSON.stringify({model:env.OPENAI_MODEL||"gpt-5.4-mini",messages:[{role:"system",content:system},{role:"user",content:instruction}],max_tokens:700})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error("OpenAI fallback failed. Check the OpenAI key.");return {provider:"OpenAI",...parseAiAction(d.choices?.[0]?.message?.content||"")};}
+ throw new Error(env.AI?"Cloudflare AI limit/error and OpenAI key is not connected. Website is still working.":"AI is not connected yet. Add Workers AI binding or OpenAI key. Website is still working.");
+}
+async function aiManagerGet(env){await ensureAiQueue(env);const {results}=await env.DB.prepare("SELECT * FROM ai_manager_queue ORDER BY created_at DESC LIMIT 30").all();return json({providers:{cloudflare:!!env.AI,openai:!!env.OPENAI_API_KEY},duplicates:await duplicateReport(env),queue:results.map(r=>({...r,action:JSON.parse(r.action_json||"{}")}))},200,NO_STORE);}
+async function aiManagerPost(env,request){const b=await bodyJson(request);const instruction=String(b.instruction||"").trim().slice(0,2000);if(!instruction)return err(400,"empty","Write an instruction first.");let r;try{r=await aiManagerCall(env,instruction);}catch(e){return err(503,"ai_unavailable",e.message);}await ensureAiQueue(env);const id=crypto.randomUUID(),now=Math.floor(Date.now()/1000);await env.DB.prepare("INSERT INTO ai_manager_queue (id,source,instruction,provider,summary,action_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?7)").bind(id,String(b.source||"Admin").slice(0,30),instruction,r.provider,r.summary,JSON.stringify(r.action),now).run();await activity(env,"ai_manager_preview","ai",id,null,null,r.provider);return json({ok:true,id,provider:r.provider,summary:r.summary,action:r.action},200,NO_STORE);}
+async function aiManagerDecide(env,id,approve){await ensureAiQueue(env);const row=await env.DB.prepare("SELECT * FROM ai_manager_queue WHERE id=?1").bind(id).first();if(!row)return err(404,"not_found","Instruction not found.");if(row.status!=="pending")return err(409,"done","This instruction is already decided.");const action=JSON.parse(row.action_json||"{}");if(approve){if(action.type==="tournament_update"){const st=await loadSettings(env);const cur=st["tournament.data"]||{};const d=action.data||{};const next={...cur};for(const k of ["name","prize","rules","schedule","ranking"])if(d[k]!==undefined)next[k]=d[k];await setSetting(env,"tournament.data",next,true);}else if(action.type==="announcement"){const d=action.data||{};const now=Math.floor(Date.now()/1000);await env.DB.prepare("INSERT INTO announcements (id,title,body,is_active,sort_order,created_at,updated_at) VALUES (?1,?2,?3,1,0,?4,?4)").bind(crypto.randomUUID(),String(d.title||"Announcement").slice(0,120),String(d.body||"").slice(0,1000),now).run();}}await env.DB.prepare("UPDATE ai_manager_queue SET status=?2,updated_at=?3 WHERE id=?1").bind(id,approve?"approved":"rejected",Math.floor(Date.now()/1000)).run();await activity(env,approve?"ai_manager_approved":"ai_manager_rejected","ai",id);return json({ok:true},200,NO_STORE);}
+
 async function adminLogin(env, request) {
   const body = await bodyJson(request);
   const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
@@ -2356,6 +2371,10 @@ var index_default = {
         m = /^\/api\/admin\/teams\/(\d+)\/history$/.exec(path);
         if (m && method === "GET") return await teamHistory(env, m[1]);
         if (path === "/api/admin/activity" && method === "GET") return await adminActivityList(env);
+        if (path === "/api/admin/ai-manager" && method === "GET") return await aiManagerGet(env);
+        if (path === "/api/admin/ai-manager" && method === "POST") return await aiManagerPost(env, request);
+        m = /^\/api\/admin\/ai-manager\/([\w-]+)\/(approve|reject)$/.exec(path);
+        if (m && method === "POST") return await aiManagerDecide(env, m[1], m[2] === "approve");
         if (path === "/api/admin/cleanup" && method === "POST") return await adminCleanup(env);
         return err(404, "not_found", "Not found.");
       }
