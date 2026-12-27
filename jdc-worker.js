@@ -1,4 +1,4 @@
-// pkg/jdc-website/worker/src/util.js
+// src/jdc-website/worker/src/util.js
 var enc = new TextEncoder();
 var nowSec = () => Math.floor(Date.now() / 1e3);
 var utcDay = (d = /* @__PURE__ */ new Date()) => d.toISOString().slice(0, 10);
@@ -156,7 +156,7 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 255 && first16[1] === 216 && first16[2] === 255;
 }
 
-// pkg/jdc-website/worker/src/ai.js
+// src/jdc-website/worker/src/ai.js
 var AI_FALLBACK = "Thank you for your message. Our team will read it and reply here. Please save your ticket code and check back for the admin reply.";
 var AI_REFUSAL = "I can only help with this website: Home, Videos upload and approval, Support tickets, joining the club, announcements, Spotlight, menu and social links. For anything else, please wait for the admin reply on your ticket.";
 var WEBSITE_FACTS = [
@@ -244,7 +244,7 @@ The current club code shown on the Home page is ${clubCode}.` : "") + "\nNever d
   }
 }
 
-// pkg/jdc-website/worker/src/b2.js
+// src/jdc-website/worker/src/b2.js
 var enc2 = new TextEncoder();
 var cachedKey = null;
 async function signingKey(secret, date, region) {
@@ -386,7 +386,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
-// pkg/jdc-website/worker/src/auth.js
+// src/jdc-website/worker/src/auth.js
 var enc3 = new TextEncoder();
 async function verifyPassword(env, password) {
   const stored = env.ADMIN_PASSWORD_HASH || "";
@@ -487,7 +487,7 @@ async function readUserSession(env, token) {
 var userCookie = (token) => `jdc_user=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
 var clearUserCookie = "jdc_user=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
 
-// pkg/jdc-website/worker/src/index.js
+// src/jdc-website/worker/src/index.js
 var NO_STORE = { "cache-control": "no-store" };
 var MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -514,7 +514,8 @@ async function loadSettings(env) {
 var menuOf = (s) => ({
   home: s["menu.home"] !== false,
   videos: s["menu.videos"] !== false,
-  support: s["menu.support"] !== false
+  support: s["menu.support"] !== false,
+  tournament: s["menu.tournament"] !== false
 });
 function capsOf(s) {
   const caps = {};
@@ -677,8 +678,9 @@ async function publicBootstrap(env, request) {
       video: s["spotlight.file_key"] ? null : spotlightVideo
     } : { name: "", description: "", image_url: "", media: null, video: null },
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
+    tournament: menu.tournament ? s["tournament.data"] || null : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v19",
+    app_version: "2026-12-27-layout-v27",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1613,10 +1615,11 @@ async function adminTicketReply(env, request, ticketId, replyId) {
 async function adminMenu(env, request, settings) {
   const body = await bodyJson(request);
   const before = menuOf(settings);
-  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support };
+  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament };
   await setSetting(env, "menu.home", after.home, true);
   await setSetting(env, "menu.videos", after.videos, true);
   await setSetting(env, "menu.support", after.support, true);
+  await setSetting(env, "menu.tournament", after.tournament, true);
   await bumpSettingsVersion(env, settings);
   await activity(env, "menu_toggled", "menu", null, JSON.stringify(before), JSON.stringify(after));
   return json({ menu: after }, 200, NO_STORE);
@@ -1642,6 +1645,7 @@ async function adminSettingsGet(env, settings) {
       "social.snapchat_on": settings["social.snapchat_on"] !== false,
       "social.whatsapp_on": settings["social.whatsapp_on"] === true,
       "support.categories": settings["support.categories"] || [],
+      "tournament.data": settings["tournament.data"] || null,
       menu: menuOf(settings),
       caps
     }
@@ -1665,6 +1669,8 @@ async function adminSettingsPut(env, request, settings) {
       if (!Array.isArray(value) || value.length === 0 || value.length > 10 || value.some((c) => typeof c !== "string" || !c.trim() || c.length > 60)) {
         return err(400, "invalid_categories", "Categories must be a list of short names.");
       }
+    } else if (key === "tournament.data") {
+      if (!value || typeof value !== "object" || JSON.stringify(value).length > 2e4) return err(400, "invalid_tournament", "Tournament data is invalid.");
     } else if (key in CAP_DEFS) {
       caps[key] = Number(value);
     } else {
