@@ -1,4 +1,4 @@
-// src/jdc-website/worker/src/util.js
+// worker/src/util.js
 var enc = new TextEncoder();
 var nowSec = () => Math.floor(Date.now() / 1e3);
 var utcDay = (d = /* @__PURE__ */ new Date()) => d.toISOString().slice(0, 10);
@@ -156,7 +156,7 @@ function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 255 && first16[1] === 216 && first16[2] === 255;
 }
 
-// src/jdc-website/worker/src/ai.js
+// worker/src/ai.js
 var AI_FALLBACK = "Thank you for your message. Our team will read it and reply here. Please save your ticket code and check back for the admin reply.";
 var AI_REFUSAL = "I can only help with this website: Home, Videos upload and approval, Support tickets, joining the club, announcements, Spotlight, menu and social links. For anything else, please wait for the admin reply on your ticket.";
 var WEBSITE_FACTS = [
@@ -244,7 +244,7 @@ The current club code shown on the Home page is ${clubCode}.` : "") + "\nNever d
   }
 }
 
-// src/jdc-website/worker/src/b2.js
+// worker/src/b2.js
 var enc2 = new TextEncoder();
 var cachedKey = null;
 async function signingKey(secret, date, region) {
@@ -386,7 +386,7 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
   return res;
 }
 
-// src/jdc-website/worker/src/auth.js
+// worker/src/auth.js
 var enc3 = new TextEncoder();
 async function verifyPassword(env, password) {
   const stored = env.ADMIN_PASSWORD_HASH || "";
@@ -487,7 +487,7 @@ async function readUserSession(env, token) {
 var userCookie = (token) => `jdc_user=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
 var clearUserCookie = "jdc_user=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
 
-// src/jdc-website/worker/src/index.js
+// worker/src/index.js
 var NO_STORE = { "cache-control": "no-store" };
 var MSG = {
   dailyUpload: "Today's upload limit has been reached. Please try again tomorrow.",
@@ -673,6 +673,18 @@ async function editTeam(env, request, serial, admin = false) {
   await env.DB.prepare("UPDATE tournament_teams SET club_name=?1,club_code=?2,club_level=?3,country=?4,players_json=?5,updated_at=?6 WHERE serial=?7").bind(String(b.club || row.club_name).slice(0, 80), String(b.code || row.club_code).slice(0, 30), String(b.level ?? row.club_level ?? "").slice(0, 30), String(b.country ?? row.country ?? "").slice(0, 60), JSON.stringify(b.players || JSON.parse(row.players_json || "[]")).slice(0, 2e3), nowSec(), Number(serial)).run();
   return json({ ok: true }, 200, NO_STORE);
 }
+async function deleteTeam(env, request, serial, admin = false) {
+  const b = await request.json().catch(() => ({}));
+  await ensureTeamsTable(env);
+  const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE serial=?1").bind(Number(serial)).first();
+  if (!row) return err(404, "not_found", "Team not found.");
+  if (!admin) {
+    const hash = await sha256Hex(String(b.edit_code || "") + (env.TICKET_PEPPER || ""));
+    if (hash !== row.edit_code_hash) return err(403, "invalid_edit_code", "Edit code is incorrect. You can delete only your own team.");
+  }
+  await env.DB.prepare("DELETE FROM tournament_teams WHERE serial=?1").bind(Number(serial)).run();
+  return json({ ok: true }, 200, NO_STORE);
+}
 async function publicMenu(env) {
   const s = await loadSettings(env);
   return json({ menu: menuOf(s), settings_version: Number(s["settings_version"]) || 1 }, 200, NO_STORE);
@@ -716,7 +728,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v30",
+    app_version: "2026-12-27-layout-v34",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -2162,6 +2174,8 @@ var index_default = {
       if (path === "/api/tournament/teams" && method === "POST") return await registerTeam(env, request);
       m = /^\/api\/tournament\/teams\/(\d+)\/edit$/.exec(path);
       if (m && method === "POST") return await editTeam(env, request, m[1], false);
+      m = /^\/api\/tournament\/teams\/(\d+)\/delete$/.exec(path);
+      if (m && method === "POST") return await deleteTeam(env, request, m[1], false);
       if (path === "/api/tickets" && method === "POST") return await createTicket(env, request, "support");
       if (path === "/api/support-us/tickets" && method === "POST") return await createTicket(env, request, "portal");
       if (path === "/api/tickets/status" && method === "GET") return await ticketStatus(env, request, url);
@@ -2211,6 +2225,8 @@ var index_default = {
         if (path === "/api/admin/spotlight/file" && method === "DELETE") return await spotlightFileDelete(env);
         m = /^\/api\/admin\/teams\/(\d+)\/edit$/.exec(path);
         if (m && method === "POST") return await editTeam(env, request, m[1], true);
+        m = /^\/api\/admin\/teams\/(\d+)\/delete$/.exec(path);
+        if (m && method === "POST") return await deleteTeam(env, request, m[1], true);
         if (path === "/api/admin/activity" && method === "GET") return await adminActivityList(env);
         if (path === "/api/admin/cleanup" && method === "POST") return await adminCleanup(env);
         return err(404, "not_found", "Not found.");
