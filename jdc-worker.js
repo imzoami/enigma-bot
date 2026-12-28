@@ -158,70 +158,203 @@ function jpegMagicOk(first16) {
 
 // worker/src/ai.js
 var AI_FALLBACK = "Thank you for your message. Our team will read it and reply here. Please save your ticket code and check back for the admin reply.";
-var AI_REFUSAL = "I can only help with this website: Home, Videos upload and approval, Support tickets, joining the club, announcements, Spotlight, menu and social links. For anything else, please wait for the admin reply on your ticket.";
+var AI_REFUSAL = "I can only help with the 410 JUTTDONTCARE club and this website: club joining, Tournament, Registration, Registered Teams, Prize, Schedule, Ranking, Rules, Videos, Sign In/Create Account, Admin approval, Announcements, Spotlight, Support and social links. For anything else, please wait for the admin reply on your ticket.";
+// Support knowledge / FAQs (internal only — not a public FAQ section).
+// Written as question -> answer so Support can match visitor questions.
 var WEBSITE_FACTS = [
-  "This is the official website of the 410 JUTTDONTCARE Ludo Star Club.",
-  "Home page: club code with a Copy button, announcements, Spotlight, and social links.",
-  "Videos menu: upload video with title and date; Ludo username/ID is optional. Complete verification, then tap Upload. Video stays private for admin review. Approved video is Hidden by default; it becomes public only when admin taps Show.",
-  "Support page: visitors send a support ticket and get a ticket code. They check status and admin replies with that code, and can send a follow-up message.",
-  "Support Us: live chat with the club team. It does not give a ticket code.",
-  "Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.",
-  "Announcements and Spotlight are posted by the admin on the Home page.",
-  "Menu items (Home, Videos, Support, Tournament) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.",
-  "Club code is 1644607, shown on Home with Copy.",
-  "Login/Register: tap Profile (top corner), one popup with Login/Register tabs. Register with username, email, password, then enter the email code on the separate code screen. Forgot password is beside Register. After login tap your small side avatar for username, Change Photo, Remove Photo, Logout, Switch Account. Photo any size is auto-shrunk (JPG/PNG/WebP).",
-  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration exact steps: Tournament > Registration (no login needed), choose 4 Players (4P) or 2 Players (2P) if open. 4P: Club Name, Club Code, Country (optional), Club Level, Player 1-4 each ID Name and Player ID. 2P: Team Name, VIP Group Name (optional), Country, Player 1-2 each ID Name and Player ID. Then tap Register. Guests can register without login. A logged-in account can register one team and edit it once. Duplicate Player ID is blocked across 2P and 4P; same player name is allowed. Duplicate club code is blocked for 4P. Registered Teams and Prize need sign-in; everything else (Home, Videos, Support, Registration, Schedule, Ranking, Rules) is open without login. Registered Teams shows total and serial list after sign-in. Ranking is Win/Loss + team name + number, Win above Loss.",
-  "Prize: use only CURRENT SITE DATA prize. If prize is not set yet, say prize is not announced yet and it will appear in Tournament > Prize tab. Never guess prize, gems, money or date.",
-  "Video exact steps: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. It stays private for admin review. Approved is Hidden by default; public only after admin Show.",
-  "Verification is only on Videos upload, never on Support or account sign-in. Hidden approved video is not public unless admin selects it as Spotlight.",
-  "Support ticket: Support page, save ticket code, check status/replies and follow up with code. Support Us live chat: floating button, no ticket code, chat stays after refresh.",
-  "Social links are on the Home page under Follow Us.",
-  "If you do not know the answer from these facts, say the admin will reply on the ticket. Never invent facts, dates, codes or links."
+  "Q: What is this website / club? A: Official website of 410 JUTT DON'T CARE (410 JUTTDONTCARE), Official Ludo Star Club, at https://www.410jdc.com. Club ID/code is 1644607.",
+  "Q: How do I join the club? A: First visit shows a welcome popup with 410 LUDO STAR CLUB, ID 1644607 and a JOIN CLUB button that opens Ludo Star. Or use club ID 1644607 in Ludo Star to find/join the club. Close the popup with the small X in the top corner; it shows once per browser.",
+  "Q: What is 410 NON UNDO VIP / JOIN VIP? A: The welcome popup also shows 410 NON UNDO VIP, Exclusive VIP Community. Its JOIN VIP button is hidden until the admin adds the VIP link, so if no button is visible the link is not added yet.",
+  "Q: What menus/pages are on the website? A: Home, Videos, Support, Tournament, Info. Info has guides only: Club Guide, Tournament Guide, Registration Guide, Sign In Guide, Videos Guide, Support Guide, Profile Guide and Theme Guide. Admin can switch a menu off; a closed menu means that section is temporarily unavailable.",
+  "Q: What is the tournament name / details / is it for Club or VIP / 2P or 4P? A: Always answer from CURRENT SITE DATA fetched fresh from admin settings: tournament name, tournament details, tournament for (Club, VIP, or Club and VIP), and Registration open/closed 4P and 2P. If name/details are not set yet, say admin has not added them yet. Never invent.",
+  "Q: What is on Home? A: Announcements, Spotlight and Follow Us social links. New club updates appear in Announcements/Spotlight when admin posts them.",
+  "Q: How do I change dark/white theme? A: Tap the sun/moon switch at the top. Dark is default, light/white is the other option, and the choice is saved on that browser.",
+  "Q: Do I need login to use the website? A: No. Home, Videos, Support, Tournament Registration, Schedule, Ranking and Rules are open without login. Login is needed only to view Registered Teams and Prize.",
+  "Q: How do I Sign In / Create Account? A: Tap Sign In at the top corner. One card only: Sign In, or switch with Create Account. Create Account needs username, email and password, then enter the email code on the separate code screen. After email verify it shows Welcome to 410 JDC; normal login shows Welcome Back.",
+  "Q: Can I sign in with Google/Facebook? A: If the Google button shows on the Sign In/Create Account card, tap it and choose the Google account; first time creates the account automatically, no email code. Facebook works the same only if Continue with Facebook button is visible; if it is not visible, Facebook sign-in is not available yet.",
+  "Q: I forgot my password / code did not come? A: On Sign In tap Forgot Password, enter your email and follow the email code steps. For Create Account, check the same email inbox/spam for the code and enter it on the code screen. Never share your password or code with anyone, Support will never ask for it.",
+  "Q: What is in my Profile after login? A: Tap your avatar at the top: username, masked email, Change Photo, Remove Photo, Switch Account and Logout. Photo JPG/PNG/WebP, any size is auto-shrunk. Approved admins also see Admin Panel there; the owner also sees Manage Admins.",
+  "Q: What are the Tournament tabs? A: Registration, Registered Teams, Schedule, Ranking, Rules and Prize. Prize is only on the Prize tab, never in other tabs.",
+  "Q: How do I register a team / join tournament? A: Tournament > Registration, no login needed (guest allowed). Choose 4 Players (4P) or 2 Players (2P), whichever is open, fill the form and tap Register Team. On success the team gets a serial number.",
+  "Q: What are 4P registration fields? A: 4P: Club Name (required), Club Code (required), Country with flag (optional), Club Level, and Player 1-4 each with ID Name and Player ID (all required).",
+  "Q: What are 2P registration fields? A: 2P: Team Name (required), VIP Group Name (optional), Country with flag, and Player 1-2 each with ID Name and Player ID (all required). 2P has no Club Code or Club Level.",
+  "Q: 2P or 4P registration is closed / button not showing? A: Admin controls 2P and 4P with separate on/off switches. If a type is off, that registration is closed and its button does not show; use the open type or wait for admin to open it. Use CURRENT SITE DATA registration open/closed state.",
+  "Q: Duplicate Player ID / Already registered error? A: The same Player ID cannot be used twice in one team and cannot be in another 2P or 4P team. Same ID Name is allowed, only Player ID must be different. For 4P, a Club Code already used by another team is also blocked. Check every Player ID and Club Code, then register again.",
+  "Q: Can one account register more than one team? Can I edit my team? A: A logged-in account can register one team and edit it one time only from Registration. Guest registration has no account, so guest cannot edit later; contact Support/admin for a change. After the one edit is used, contact admin through Support.",
+  "Q: How do I see Registered Teams / my team / player IDs? A: Sign in first, then Tournament > Registered Teams. It shows total teams, 4P/2P count, All / 4 Players / 2 Players filter and search by team, code, player or country. Tap a team name to open its players' ID Name and Player ID. Support must never list teams or player IDs to a guest.",
+  "Q: What is the Prize / prize pool? A: Prize is only in Tournament > Prize and needs sign-in to view. Support never discloses the prize value. If CURRENT SITE DATA says prize not set, prize is not announced yet and will appear in the Prize tab when admin adds it. Never guess prize, gems, money or date.",
+  "Q: When is the match / Schedule? A: Tournament > Schedule, open without login. It shows schedule picture if admin added one and match Date, Time and Match rows. If CURRENT SITE DATA schedule is empty, no matches are scheduled yet; admin will update Schedule and Announcements.",
+  "Q: What is Ranking / Win Loss? A: Tournament > Ranking, open without login. Ranking shows Result (Win/Loss), Team Number and Team Name, with Win teams above Loss teams. If CURRENT SITE DATA ranking is empty, no ranking yet.",
+  "Q: What are the Rules? A: Tournament > Rules, open without login, numbered rules added by admin. If CURRENT SITE DATA rules are empty, no rules are added yet. Always follow the Rules tab and admin decision.",
+  "Q: Tournament name? A: Use CURRENT SITE DATA tournament name. If not set, tournament name will be added by admin; do not invent a name.",
+  "Q: How do I upload a video? A: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. Verification is only on Videos upload, never on Support or Sign In.",
+  "Q: Why is my video not showing / pending / approved? A: Uploaded video stays private for admin review. Approved video is Hidden by default and becomes public only when admin taps Show. A hidden approved video can still be selected by admin as Spotlight. Support cannot approve or show a video; wait for admin review.",
+  "Q: What is Spotlight / Announcements? A: Admin posts Announcements and Spotlight (image or approved video) on Home. If empty, Spotlight/announcements are coming soon or no announcements right now; check Home for new updates.",
+  "Q: How do I contact Support / ticket vs live chat? A: Support page ticket: send ticket, save the ticket code, use that code to check status, admin reply and send follow-up. Support Us live chat: floating chat button, no ticket code, chat stays after refresh. Give clear details: team name, serial, Player ID or club code if the issue is about registration, but never password/code.",
+  "Q: How do I become Admin / where is Admin Panel? A: There is no admin link and no admin password. First create/sign in to your website account. The owner approves accounts from Profile > Manage Admins (Approve Admin / Remove Admin). After approval, Admin Panel button appears in your Profile. Normal users do not see it. Approved admins cannot approve other admins; only the owner can. Remove Admin takes access away immediately.",
+  "Q: I am admin but Admin Panel not showing? A: Sign in with the same approved account and tap your avatar/Profile. If still not showing, your account is not approved yet or approval was removed; ask the owner/admin through Support. Do not use any old admin link or password, they do not work.",
+  "Q: Social links? A: Home > Follow Us shows only the social links admin has switched on. Use CURRENT SITE DATA socials; empty means that link is not shown. Never give personal accounts.",
+  "Q: Privacy / Terms? A: Privacy Policy is at /privacy and Terms of Service at /terms, links in the footer. One logged-in account one team, duplicate Player ID rejected, videos reviewed before showing, admin decision final.",
+  "Q: Website/page not opening or old design showing? A: Refresh the page once and check you are on https://www.410jdc.com. If a menu is missing, admin may have switched it off. If it still fails, send Support ticket with page name and what error shows.",
+  "Never invent facts, dates, prize, schedule, rules, ranking, links or team details. If answer is not in these FAQs or CURRENT SITE DATA, say admin will check/reply on Support ticket. Never internal/backend/code/hosting/password/token/personal/admin private data. Never claim admin approved/resolved/done something."
 ].join("\n");
 var BLOCKED = /\b(password|passwd|token|api[\s-]?key|secret|credential|backend|source code|codebase|server|hosting|host|storage|bucket|payload|database|admin panel login|personal|phone number|address|salary|income)\b/i;
 function isBlockedTopic(text) {
-  return BLOCKED.test(String(text || ""));
+  const t = String(text || "");
+  // Own-account help and admin-approval questions are normal Support topics.
+  if (/\b(forgot|reset|change|recover|bhool|bhul)\b[^.]{0,40}\bpassword\b/i.test(t)) return false;
+  if (/\b(admin|approval|approve)\b/i.test(t) && !/\b(password|token|secret|credential)\b/i.test(t)) return false;
+  return BLOCKED.test(t);
 }
 function smartLocalReply(text, settings = {}) {
-  const t = String(text || "").toLowerCase();
-  const urduScript = /[\u0600-\u06FF]/.test(String(text || ""));
-  const urdu = urduScript || /\b(kese|kaise|kaisay|kahan|karun|karoon|batao|hai|kya|hai|mera|meri|nahi|karna|chahiye|batao|video upload)\b/.test(t);
-  const code = settings["site.club_code"] || "";
-  if (urduScript && /(ویڈیو|اپلوڈ|بھیج)/.test(String(text || ""))) {
-    return "\u0648\u06CC\u0688\u06CC\u0648\u0632 \u0635\u0641\u062D\u06D2 \u067E\u0631 \u062C\u0627\u0626\u06CC\u06BA\u060C \u0639\u0646\u0648\u0627\u0646 \u0644\u06A9\u06BE\u06CC\u06BA\u060C \u0648\u06CC\u0688\u06CC\u0648 \u0645\u0646\u062A\u062E\u0628 \u06A9\u0631\u06CC\u06BA\u060C \u062A\u0635\u062F\u06CC\u0642 \u0645\u06A9\u0645\u0644 \u06A9\u0631 \u06A9\u06D2 \u0627\u067E\u0644\u0648\u0688 \u062F\u0628\u0627\u0626\u06CC\u06BA\u06D4\n\u0648\u06CC\u0688\u06CC\u0648 \u0627\u06CC\u0688\u0645\u0646 \u06A9\u06CC \u0645\u0646\u0638\u0648\u0631\u06CC \u06A9\u06D2 \u0628\u0639\u062F \u0639\u0648\u0627\u0645\u06CC \u0646\u0638\u0631 \u0622\u0626\u06D2 \u06AF\u06CC\u06D4";
+  const raw = String(text || "");
+  const t = raw.toLowerCase();
+  const urduScript = /[\u0600-\u06FF]/.test(raw);
+  const urdu = urduScript || /\b(kese|kaise|kaisay|kahan|karun|karoon|batao|btayo|hai|kya|mera|meri|nahi|nhi|karna|chahiye|chahiya|kab|kyun|kyo|wala|wali|dikh|dikha|lagana|dalna|bhej|shamil|inaam)\b/.test(t);
+  const td = settings["tournament.data"] || {};
+  const reg4 = settings["reg_4p_enabled"] !== false;
+  const reg2 = settings["reg_2p_enabled"] !== false;
+  const pick = (en, ru, ur) => urduScript ? (ur || ru) : urdu ? ru : en;
+  // Admin approval first (before generic login/support)
+  if (/(admin|approval|approve|manage admins)/.test(t) || /(ایڈمن|منظوری)/.test(raw)) {
+    return pick(
+      "Admin Panel is by account approval only. There is no admin link or admin password.\nFirst Sign In with your account. The owner approves it from Profile > Manage Admins.\nAfter approval, Admin Panel appears in your Profile. Normal users do not see it.",
+      "Admin Panel sirf account approval se milta hai. Admin link ya admin password nahi hai.\nPehle apne account se Sign In karo. Owner Profile > Manage Admins se approve karega.\nApproval ke baad Admin Panel tumhare Profile mein ayega. Aam user ko nahi dikhta.",
+      "ایڈمن پینل صرف اکاؤنٹ منظوری سے ملتا ہے۔ ایڈمن لنک یا پاس ورڈ نہیں ہے۔\nپہلے اپنے اکاؤنٹ سے Sign In کریں۔ مالک Profile > Manage Admins سے منظور کرے گا۔\nمنظوری کے بعد Admin Panel آپ کے پروفائل میں آئے گا۔");
   }
-  if (/(upload|video.*(bhej|lagana|dalna)|bhej.*video)/.test(t)) {
-    return urdu ? "Videos menu kholo, title aur date likho. Ludo username/ID optional hai.\nVideo select karo, verification complete karke Upload dabao.\nVideo private admin review mein jayegi.\nApprove ho kar bhi Hidden rahegi, admin Show kare to public hogi." : "Open Videos, add title and date. Ludo username/ID is optional.\nSelect the video, complete verification and tap Upload.\nIt stays private for admin review.\nApproved stays Hidden; public only after admin Show.";
+  if (/(forgot|reset|recover|bhool|bhul).{0,40}password|password.{0,30}(forgot|reset|bhool|nahi|nhi|wrong|galat)|code.{0,30}(nahi|nhi|not|didn|spam|inbox)/.test(t) || /(پاس ورڈ|کوڈ)/.test(raw)) {
+    return pick(
+      "Tap Sign In at the top, then Forgot Password.\nEnter your email and follow the email code steps to set a new password.\nFor Create Account code, check the same email inbox and spam. Never share your password or code.",
+      "Upar Sign In dabao, phir Forgot Password kholo.\nApni email likho aur email code se naya password banao.\nCreate Account code ke liye wahi email inbox aur spam check karo. Password/code kisi ko mat do.",
+      "اوپر Sign In دبائیں، پھر Forgot Password کھولیں۔\nاپنی ای میل لکھیں اور ای میل کوڈ سے نیا پاس ورڈ بنائیں۔\nکوڈ کے لیے وہی ای میل ان باکس اور اسپام چیک کریں۔ پاس ورڈ/کوڈ کسی کو نہ دیں۔");
   }
-  if (/(club code|shamil|member|club.*join)/.test(t)) {
-    return urdu ? `Home page par club code${code ? " " + code : ""} hai, Copy karke Ludo Star mein use karo.
-Masla ho to Support mein Club joining ticket bhejo.` : `Copy the club code${code ? " " + code : ""} from the Home page and use it in Ludo Star.
-For joining problems, send a Club joining support ticket.`;
+  if (/(google|facebook).{0,40}(login|sign|account)|sign in with|continue with/.test(t)) {
+    return pick(
+      "Tap Sign In at the top. If the Google button shows, tap it and choose your Google account.\nFirst time creates your account automatically, no email code.\nFacebook works only if Continue with Facebook button is visible.",
+      "Upar Sign In dabao. Google button dikhe to tap karke apna Google account choose karo.\nPehli bar account khud ban jayega, email code nahi ayega.\nFacebook sirf tab hoga jab Continue with Facebook button dikhe.",
+      "اوپر Sign In دبائیں۔ Google بٹن دکھے تو اپنا گوگل اکاؤنٹ منتخب کریں۔\nپہلی بار اکاؤنٹ خود بن جائے گا، ای میل کوڈ نہیں آئے گا۔\nFacebook صرف تب ہوگا جب اس کا بٹن دکھے۔");
   }
-  if (/(ticket|support|reply|jawab|status)/.test(t)) {
-    return urdu ? "Support page par ticket bhejo, ticket code save kar lo.\nUsi code se status aur admin reply check hoga." : "Send a ticket on the Support page and save your ticket code.\nUse that code to check status and the admin reply.";
+  if (/(sign in|login|log in|create account|register account|account banana|profile|photo|avatar|logout|switch account)/.test(t) || /(لاگ ان|اکاؤنٹ|پروفائل)/.test(raw)) {
+    return pick(
+      "Tap Sign In at the top corner. Use Sign In, or switch to Create Account on the same card.\nCreate Account: username, email, password, then email code on the next screen.\nLogin is needed only for Registered Teams and Prize. After login, tap your avatar for Profile, Change Photo, Switch Account and Logout.",
+      "Upar corner mein Sign In dabao. Wahi card par Sign In ya Create Account choose karo.\nCreate Account mein username, email, password, phir alag screen par email code ayega.\nLogin sirf Registered Teams aur Prize ke liye chahiye. Login ke baad avatar par Profile, Change Photo, Switch Account aur Logout milega.",
+      "اوپر کونے میں Sign In دبائیں۔ اسی کارڈ پر Sign In یا Create Account منتخب کریں۔\nCreate Account میں صارف نام، ای میل، پاس ورڈ، پھر الگ اسکرین پر ای میل کوڈ آئے گا۔\nلاگ ان صرف Registered Teams اور Prize کے لیے چاہیے۔");
+  }
+  if (/(duplicate|already registered|player id.{0,30}(block|same|error|masla|issue)|club code.{0,30}(block|same|error))/.test(t)) {
+    return pick(
+      "Duplicate Player ID is blocked in the same team and across 2P and 4P teams. Same ID Name is allowed.\nFor 4P, a Club Code already used by another team is also blocked.\nCheck every Player ID and Club Code, fix the duplicate, then Register again.",
+      "Duplicate Player ID ek team mein bhi block hai aur 2P/4P dono teams mein bhi. Same ID Name chalega.\n4P mein jo Club Code pehle use ho chuka ho, wo bhi block hai.\nHar Player ID aur Club Code check karke duplicate theek karo, phir Register karo.",
+      "Duplicate Player ID ایک ٹیم میں بھی بلاک ہے اور 2P/4P دونوں میں بھی۔ ایک جیسا ID Name چلے گا۔\n4P میں استعمال شدہ Club Code بھی بلاک ہے۔\nہر Player ID اور Club Code چیک کر کے درست کریں، پھر Register کریں۔");
+  }
+  if (/(edit|change|galat|wrong).{0,40}(team|player|registration)|team.{0,30}(edit|change)/.test(t)) {
+    return pick(
+      "A logged-in account can edit its own team one time only from Tournament > Registration.\nGuest team has no account, so guest cannot edit it.\nIf your one edit is used or you registered as guest, send a Support ticket with team name and serial.",
+      "Login wala account apni team Tournament > Registration se sirf ek bar edit kar sakta hai.\nGuest team ka account nahi hota, is liye guest edit nahi kar sakta.\nEk edit use ho gaya ho ya guest register kiya ho to team name aur serial ke saath Support ticket bhejo.",
+      "لاگ ان والا اکاؤنٹ اپنی ٹیم صرف ایک بار ایڈٹ کر سکتا ہے۔\nمہمان ٹیم کا اکاؤنٹ نہیں ہوتا، اس لیے وہ ایڈٹ نہیں کر سکتا۔\nایڈٹ استعمال ہو جائے تو ٹیم نام اور سیریل کے ساتھ Support ٹکٹ بھیجیں۔");
+  }
+  if (/(2p|2 players|two players|vip group)/.test(t) && /(register|registration|team|field|form|closed|band|open|kese|kaise|kaisay|how)/.test(t)) {
+    if (!reg2) return pick("2P registration is currently closed by admin.\nUse 4P if it is open, or wait for admin to open 2P.", "2P registration abhi admin ne band ki hai.\n4P open ho to wo use karo, ya admin ke 2P open karne ka wait karo.", "2P رجسٹریشن ابھی بند ہے۔\n4P کھلی ہو تو وہ استعمال کریں، یا ایڈمن کے کھولنے کا انتظار کریں۔");
+    return pick(
+      "Open Tournament > Registration. No login is needed. Choose 2 Players (2P).\nTeam Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID.\nThen tap Register Team. Duplicate Player ID is blocked, same name is allowed.",
+      "Tournament > Registration kholo, login ki zaroorat nahi. 2 Players (2P) choose karo.\nTeam Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID likho.\nPhir Register Team dabao. Duplicate Player ID block hai, same name chalega.",
+      "Tournament > Registration کھولیں، لاگ ان کی ضرورت نہیں۔ 2 Players (2P) منتخب کریں۔\nTeam Name، VIP Group Name (اختیاری)، Country، Player 1-2 ID Name + Player ID لکھیں۔\nپھر Register Team دبائیں۔ Duplicate Player ID بلاک ہے۔");
+  }
+  if (/(4p|4 players|four players|club level)/.test(t) && /(register|registration|team|field|form|closed|band|open|kese|kaise|kaisay|how)/.test(t)) {
+    if (!reg4) return pick("4P registration is currently closed by admin.\nUse 2P if it is open, or wait for admin to open 4P.", "4P registration abhi admin ne band ki hai.\n2P open ho to wo use karo, ya admin ke 4P open karne ka wait karo.", "4P رجسٹریشن ابھی بند ہے۔\n2P کھلی ہو تو وہ استعمال کریں، یا ایڈمن کے کھولنے کا انتظار کریں۔");
+    return pick(
+      "Open Tournament > Registration. No login is needed. Choose 4 Players (4P).\nClub Name, Club Code, Country (optional), Club Level, Player 1-4 ID Name + Player ID.\nThen tap Register Team. Duplicate Player ID and duplicate Club Code are blocked.",
+      "Tournament > Registration kholo, login ki zaroorat nahi. 4 Players (4P) choose karo.\nClub Name, Club Code, Country (optional), Club Level, Player 1-4 ID Name + Player ID likho.\nPhir Register Team dabao. Duplicate Player ID aur duplicate Club Code block hai.",
+      "Tournament > Registration کھولیں، لاگ ان کی ضرورت نہیں۔ 4 Players (4P) منتخب کریں۔\nClub Name، Club Code، Country (اختیاری)، Club Level، Player 1-4 ID Name + Player ID لکھیں۔\nپھر Register Team دبائیں۔");
+  }
+  if (/(registration|\bregister\b|team.*(add|register|banana|join)|tournament.*(join|register)|hissa|entry)/.test(t) && !/(registered teams|teams list)/.test(t) || /(رجسٹریشن|ٹیم)/.test(raw)) {
+    const openTxt = reg4 && reg2 ? "4P and 2P both open" : reg4 ? "only 4P open, 2P closed" : reg2 ? "only 2P open, 4P closed" : "both 2P and 4P closed";
+    return pick(
+      `Open Tournament > Registration. No login is needed, guest can register. Right now ${openTxt}.\n4P: Club Name, Club Code, Country (optional), Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Then Register Team.`,
+      `Tournament > Registration kholo, login ki zaroorat nahi, guest bhi register kar sakta hai. Abhi ${reg4 && reg2 ? "4P aur 2P dono open hain" : reg4 ? "sirf 4P open hai, 2P band hai" : reg2 ? "sirf 2P open hai, 4P band hai" : "2P aur 4P dono band hain"}.\n4P: Club Name, Club Code, Country (optional), Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Phir Register Team dabao.`,
+      "Tournament > Registration کھولیں، لاگ ان کی ضرورت نہیں، مہمان بھی رجسٹر کر سکتا ہے۔\n4P: Club Name، Club Code، Country (اختیاری)، Club Level، Player 1-4 ID Name + Player ID۔\n2P: Team Name، VIP Group Name (اختیاری)، Country، Player 1-2 ID Name + Player ID۔ پھر Register Team دبائیں۔");
+  }
+  if (/(registered teams|teams list|my team|meri team|team list|serial|search team)/.test(t)) {
+    return pick(
+      "Sign in first, then open Tournament > Registered Teams.\nThere you can see total teams, All / 4 Players / 2 Players filter and search.\nTap a team name to open players' ID Name and Player ID.",
+      "Pehle Sign In karo, phir Tournament > Registered Teams kholo.\nWahan total teams, All / 4 Players / 2 Players filter aur search milega.\nTeam name par tap karne se players ke ID Name aur Player ID khulenge.",
+      "پہلے Sign In کریں، پھر Tournament > Registered Teams کھولیں۔\nوہاں کل ٹیمیں، فلٹر اور سرچ ملے گی۔\nٹیم نام پر ٹیپ کرنے سے کھلاڑیوں کے ID Name اور Player ID کھلیں گے۔");
+  }
+  if (/(prize|inaam|gems|prize pool)/.test(t) || /(انعام)/.test(raw)) {
+    if (td.prize) return pick("Prize is in Tournament > Prize.\nSign in first, then open the Prize tab to view it.\nPrize value is not shared in Support chat.", "Prize Tournament > Prize tab mein hai.\nPehle Sign In karo, phir Prize tab khol kar dekho.\nPrize ki value Support chat mein nahi batayi jati.", "انعام Tournament > Prize ٹیب میں ہے۔\nپہلے Sign In کریں، پھر Prize ٹیب کھول کر دیکھیں۔");
+    return pick("Prize is not announced yet.\nWhen admin adds it, it will appear in Tournament > Prize.\nSign in will be needed to view the Prize tab.", "Prize abhi announce nahi hua.\nJab admin add karega, Tournament > Prize tab mein ayega.\nPrize dekhne ke liye Sign In chahiye hoga.", "انعام ابھی اعلان نہیں ہوا۔\nجب ایڈمن شامل کرے گا تو Tournament > Prize ٹیب میں آئے گا۔");
+  }
+  if (/(schedule|match.*kab|date|time|kab hai|kab hoga)/.test(t) || /(شیڈول|میچ)/.test(raw)) {
+    const sch = Array.isArray(td.schedule) ? td.schedule : [];
+    if (sch.length) return pick("Schedule is in Tournament > Schedule, no login needed.\nMatch date, time and match rows are shown there.\nCheck Schedule again before your match for any admin update.", "Schedule Tournament > Schedule tab mein hai, login ki zaroorat nahi.\nMatch date, time aur match wahan dikhte hain.\nMatch se pehle Schedule dobara check kar lena.", "شیڈول Tournament > Schedule ٹیب میں ہے، لاگ ان کی ضرورت نہیں۔\nمیچ کی تاریخ، وقت اور میچ وہاں دکھتے ہیں۔");
+    return pick("No matches are scheduled yet.\nWhen admin adds them, date and time will appear in Tournament > Schedule.\nCheck Home Announcements for updates.", "Abhi koi match schedule nahi hua.\nJab admin add karega, date aur time Tournament > Schedule mein ayega.\nUpdate ke liye Home Announcements check karo.", "ابھی کوئی میچ شیڈول نہیں ہوا۔\nجب ایڈمن شامل کرے گا تو تاریخ اور وقت Tournament > Schedule میں آئے گا۔");
+  }
+  if (/(ranking|rank|win|loss|result)/.test(t)) {
+    const rk = Array.isArray(td.ranking) ? td.ranking : [];
+    if (rk.length) return pick("Ranking is in Tournament > Ranking, no login needed.\nIt shows Result, Team Number and Team Name.\nWin teams are above Loss teams.", "Ranking Tournament > Ranking tab mein hai, login ki zaroorat nahi.\nWahan Result, Team Number aur Team Name dikhta hai.\nWin wali teams upar aur Loss wali neeche hoti hain.", "درجہ بندی Tournament > Ranking ٹیب میں ہے، لاگ ان کی ضرورت نہیں۔\nWin ٹیمیں اوپر اور Loss ٹیمیں نیچے ہوتی ہیں۔");
+    return pick("No ranking yet.\nWhen admin adds results, Win/Loss ranking will appear in Tournament > Ranking.", "Abhi ranking nahi ayi.\nJab admin result add karega, Win/Loss ranking Tournament > Ranking mein ayegi.", "ابھی درجہ بندی نہیں آئی۔\nجب ایڈمن نتیجہ شامل کرے گا تو Tournament > Ranking میں آئے گی۔");
+  }
+  if (/(rules|rule|qanoon|shart)/.test(t) || /(قوانین|اصول)/.test(raw)) {
+    const rules = Array.isArray(td.rules) ? td.rules : [];
+    if (rules.length) return pick("Rules are in Tournament > Rules, no login needed.\nRead all numbered rules there before your match.\nAdmin decision is final.", "Rules Tournament > Rules tab mein hain, login ki zaroorat nahi.\nMatch se pehle wahan saare numbered rules parh lo.\nAdmin ka faisla final hoga.", "قوانین Tournament > Rules ٹیب میں ہیں، لاگ ان کی ضرورت نہیں۔\nمیچ سے پہلے تمام قوانین پڑھ لیں۔ ایڈمن کا فیصلہ حتمی ہوگا۔");
+    return pick("No rules are added yet.\nWhen admin adds them, they will appear in Tournament > Rules.", "Abhi rules add nahi hue.\nJab admin add karega, Tournament > Rules tab mein ayenge.", "ابھی قوانین شامل نہیں ہوئے۔\nجب ایڈمن شامل کرے گا تو Tournament > Rules ٹیب میں آئیں گے۔");
+  }
+  if (/(info menu|info page|guide|guides)/.test(t)) {
+    return pick("Open the Info menu for guides: Club, Tournament, Registration, Sign In, Videos, Support, Profile and Theme guides.", "Info menu kholo, wahan Club, Tournament, Registration, Sign In, Videos, Support, Profile aur Theme guides hain.", "Info مینو کھولیں، وہاں تمام گائیڈز موجود ہیں۔");
+  }
+  if (/(tournament details|tournament detail|club ka hai|vip ka hai|club or vip|club ya vip|kis ke liye|for club|for vip)/.test(t)) {
+    const aud = td.audience || "Club";
+    return pick(
+      `${td.name ? "Tournament name is " + td.name + ". " : "Tournament name will be added by admin. "}It is for ${aud}.\n${td.details ? td.details : "Tournament details will be added by admin."}\nRegistration: 4P is ${reg4 ? "open" : "closed"}, 2P is ${reg2 ? "open" : "closed"}.`,
+      `${td.name ? "Tournament ka naam " + td.name + " hai. " : "Tournament ka naam admin add karega. "}Ya ${aud} ke liye hai.\n${td.details ? td.details : "Tournament details admin add karega."}\nRegistration: 4P ${reg4 ? "open" : "closed"} hai, 2P ${reg2 ? "open" : "closed"} hai.`,
+      `${td.name ? "ٹورنامنٹ کا نام " + td.name + " ہے۔ " : ""}یہ ${aud} کے لیے ہے۔\n${td.details || "تفصیلات ایڈمن شامل کرے گا۔"}`);
+  }
+  if (/(tournament name|tournament ka naam|tournament)/.test(t)) {
+    return pick(
+      `${td.name ? "Tournament name is " + td.name + " (for " + (td.audience||"Club") + ")." : "Tournament name will be added by admin."}${td.details ? "\n" + td.details : ""}\nRegistration: 4P is ${reg4?"open":"closed"}, 2P is ${reg2?"open":"closed"}.\nOpen Tournament for Registration, Registered Teams, Schedule, Ranking, Rules and Prize.\nRegistration, Schedule, Ranking and Rules need no login; Registered Teams and Prize need Sign In.`,
+      `${td.name ? "Tournament ka naam " + td.name + " hai." : "Tournament ka naam admin add karega."}\nTournament menu mein Registration, Registered Teams, Schedule, Ranking, Rules aur Prize hain.\nRegistration, Schedule, Ranking aur Rules bina login hain; Registered Teams aur Prize ke liye Sign In chahiye.`,
+      "Tournament مینو میں Registration، Registered Teams، Schedule، Ranking، Rules اور Prize ہیں۔\nRegistered Teams اور Prize کے لیے Sign In چاہیے، باقی بغیر لاگ ان ہیں۔");
+  }
+  if (/(upload|video)/.test(t) || /(ویڈیو|اپلوڈ)/.test(raw)) {
+    return pick(
+      "Open Videos, add title and date. Ludo username/ID is optional.\nSelect the video, complete verification and tap Upload.\nIt stays private for admin review. Approved stays Hidden; public only after admin Show.",
+      "Videos menu kholo, title aur date likho. Ludo username/ID optional hai.\nVideo select karo, verification complete karke Upload dabao.\nVideo private admin review mein jayegi. Approve ho kar bhi Hidden rahegi, admin Show kare to public hogi.",
+      "Videos مینو کھولیں، عنوان اور تاریخ لکھیں۔ Ludo صارف نام/ID اختیاری ہے۔\nویڈیو منتخب کریں، تصدیق مکمل کر کے Upload دبائیں۔\nویڈیو ایڈمن جائزے میں رہے گی، منظور ہو کر بھی Hidden رہے گی، ایڈمن Show کرے تو عوامی ہوگی۔");
+  }
+  if (/(club code|club id|join club|club.*join|shamil|member|vip|non undo|welcome popup)/.test(t) || /(کلب)/.test(raw)) {
+    return pick(
+      "Club ID is 1644607 for 410 LUDO STAR CLUB.\nFirst visit welcome popup has JOIN CLUB button that opens Ludo Star, or use ID 1644607 in Ludo Star to join.\n410 NON UNDO VIP button shows only when admin adds the VIP link.",
+      "410 LUDO STAR CLUB ki Club ID 1644607 hai.\nPehli bar welcome popup mein JOIN CLUB button Ludo Star kholta hai, ya Ludo Star mein ID 1644607 use karke join karo.\n410 NON UNDO VIP button tab dikhega jab admin VIP link add karega.",
+      "410 LUDO STAR CLUB کی Club ID 1644607 ہے۔\nپہلی بار ویلکم پاپ اپ میں JOIN CLUB بٹن Ludo Star کھولتا ہے، یا Ludo Star میں ID 1644607 استعمال کریں۔");
   }
   if (/(announcement|spotlight|news|update)/.test(t)) {
-    return urdu ? "Announcements aur Spotlight Home page par admin lagata hai.\nNayi update wahi dikhegi." : "Announcements and Spotlight are posted by the admin on the Home page.\nNew updates will appear there.";
+    return pick("Announcements and Spotlight are on the Home page, posted by admin.\nCheck Home for the latest club update.", "Announcements aur Spotlight Home page par admin lagata hai.\nLatest club update ke liye Home check karo.", "اعلانات اور Spotlight ہوم پیج پر ایڈمن لگاتا ہے۔\nتازہ اپڈیٹ کے لیے Home چیک کریں۔");
   }
-  if (/(snapchat|facebook|instagram|social|link)/.test(t)) {
-    return urdu ? "Social links Home page par Follow Us ke neeche hain.\nWahan se club ko follow kar sakte ho." : "Social links are on the Home page under Follow Us.\nYou can follow the club from there.";
+  if (/(snapchat|facebook|instagram|whatsapp|social|follow)/.test(t)) {
+    return pick("Social links are on Home under Follow Us.\nOnly links switched on by admin are shown there.", "Social links Home page par Follow Us ke neeche hain.\nSirf wahi links dikhte hain jo admin ne on kiye hon.", "سوشل لنکس Home پر Follow Us کے نیچے ہیں۔\nصرف وہی لنکس دکھتے ہیں جو ایڈمن نے آن کیے ہوں۔");
   }
-  if (/(approve|approval|pending|kab.*dikhe|public)/.test(t)) {
-    return urdu ? "Video private admin review mein rehti hai.\nApprove ho kar bhi Hidden rahegi.\nAdmin Show kare to hi public hogi." : "The video stays private for admin review.\nApproved stays Hidden by default.\nIt becomes public only after admin Show.";
+  if (/(theme|dark|light|white|black|sun|moon)/.test(t)) {
+    return pick("Tap the sun/moon switch at the top to change dark and light theme.\nYour choice is saved on that browser.", "Upar sun/moon switch dabao, dark aur light theme change ho jayega.\nTumhari choice usi browser mein save rahegi.", "اوپر سورج/چاند سوئچ دبائیں، ڈارک اور لائٹ تھیم بدل جائے گی۔");
   }
-  if (/(registration|register|team.*(add|register|banana)|tournament.*join)/.test(t)) return urdu ? "Tournament > Registration kholo, login ki zaroorat nahi.\n4 Players (4P) ya 2 Players (2P) choose karo jo open ho.\n4P: Club Name, Club Code, Country, Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Phir Register dabao. Bina login bhi register ho sakta hai, duplicate Player ID block hai." : "Open Tournament > Registration. No login is needed.\nChoose 4 Players (4P) or 2 Players (2P).\n4P: Club Name, Club Code, Country, Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Then tap Register. Duplicate Player ID is blocked.";
-  if (/(ranking|rank|win|loss)/.test(t)) return urdu ? "Ranking Tournament menu ke Ranking tab mein hai.\nWin wali teams upar aur Loss wali neeche dikhti hain." : "Ranking is in Tournament > Ranking.\nWin teams are above Loss teams.";
-  if (/(prize|inaam|gems)/.test(t)) { const pz=(settings["tournament.data"]||{}).prize; if(pz) return urdu ? "Prize Tournament > Prize tab mein hai.\nDekhne ke liye pehle sign in karo, phir Prize tab kholo." : "Prize is in Tournament > Prize.\nSign in first, then open the Prize tab to view it."; return urdu ? "Prize abhi announce nahi hua.\nJab announce hoga, Tournament > Prize tab mein ayega." : "Prize is not announced yet.\nIt will appear in Tournament > Prize."; }
-  if (/(schedule|match.*kab|date|time)/.test(t)) return urdu ? "Schedule Tournament menu ke Schedule tab mein hai.\nMatch date aur time wahan update hoga." : "Schedule is in Tournament > Schedule with match date and time.";
+  if (/(ticket|support|reply|jawab|status|live chat)/.test(t)) {
+    return pick(
+      "Support ticket: send it on Support page and save your ticket code to check status and admin reply.\nSupport Us live chat has no ticket code and stays after refresh.\nWrite team name/serial or Player ID if your issue is about registration. Never share password or code.",
+      "Support ticket Support page se bhejo aur ticket code save kar lo, usi se status aur admin reply check hoga.\nSupport Us live chat ka ticket code nahi hota aur refresh ke baad bhi rehti hai.\nRegistration masla ho to team name/serial ya Player ID likho. Password/code kabhi mat do.",
+      "Support ٹکٹ بھیج کر ٹکٹ کوڈ محفوظ کریں، اسی سے حالت اور ایڈمن جواب چیک ہوگا۔\nSupport Us لائیو چیٹ کا ٹکٹ کوڈ نہیں ہوتا۔ پاس ورڈ/کوڈ کبھی نہ دیں۔");
+  }
+  if (/(website|web site|link|domain|menu|page.*(nahi|nhi|not|missing)|not opening|error)/.test(t)) {
+    return pick(
+      "Official website is https://www.410jdc.com with Home, Videos, Support and Tournament menus.\nRefresh once if old design shows. Missing menu means admin switched it off.\nStill failing? Send Support ticket with page name and exact error.",
+      "Official website https://www.410jdc.com hai, menu Home, Videos, Support aur Tournament hain.\nPurana design dikhe to ek bar refresh karo. Menu missing ho to admin ne off kiya hoga.\nPhir bhi masla ho to page name aur exact error ke saath Support ticket bhejo.",
+      "سرکاری ویب سائٹ https://www.410jdc.com ہے۔\nپرانا ڈیزائن دکھے تو ایک بار ریفریش کریں۔ پھر بھی مسئلہ ہو تو Support ٹکٹ بھیجیں۔");
+  }
   return null;
 }
 async function supportContext(env, settings = {}) {
   let ctx = "";
   try {
     const td = settings["tournament.data"] || {};
-    ctx += " CURRENT SITE DATA (use only this, never invent): Tournament name=" + JSON.stringify(td.name || "not set yet") + " prize=login-required-to-view (never disclose prize value in Support)" + " rules=" + JSON.stringify(td.rules || []).slice(0,1200) + " schedule=" + JSON.stringify(td.schedule || []).slice(0,1200) + " ranking=" + JSON.stringify(td.ranking || []).slice(0,1200) + ".";
-    ctx += " Menus=" + JSON.stringify(typeof menuOf==="function"?menuOf(settings):{}) + " Club code=1644607.";
+    ctx += " CURRENT SITE DATA (fresh from admin settings, use only this, never invent): Tournament name=" + JSON.stringify(td.name || "not set yet") + " tournament details=" + JSON.stringify(td.details || "not set yet").slice(0,1200) + " tournament for (Club or VIP)=" + JSON.stringify(td.audience || "Club") + " prize=login-required-to-view (never disclose prize value in Support)" + " rules=" + JSON.stringify(td.rules || []).slice(0,1200) + " schedule=" + JSON.stringify(td.schedule || []).slice(0,1200) + " ranking=" + JSON.stringify(td.ranking || []).slice(0,1200) + ".";
+    ctx += " Menus=" + JSON.stringify(typeof menuOf==="function"?menuOf(settings):{}) + " Club code=1644607 Registration open/closed: 4P=" + (settings["reg_4p_enabled"]!==false?"open":"closed") + " 2P=" + (settings["reg_2p_enabled"]!==false?"open":"closed") + ".";
     ctx += " Spotlight name=" + JSON.stringify(settings["spotlight.name"]||"") + " description=" + JSON.stringify(settings["spotlight.description"]||"") + ".";
     const socials={facebook:settings["social.facebook_on"]===false?"":settings["social.facebook"]||"",instagram:settings["social.instagram_on"]===false?"":settings["social.instagram"]||"",snapchat:settings["social.snapchat_on"]===false?"":settings["social.snapchat"]||"https://www.snapchat.com/add/jdc410official",whatsapp:settings["social.whatsapp_on"]===true?settings["social.whatsapp"]||"":""};
     ctx += " Socials shown on Home Follow Us=" + JSON.stringify(socials) + " (empty means not shown).";
@@ -236,19 +369,34 @@ function supportReplyOk(text, reply, settings = {}) {
   const t=String(text||"").toLowerCase(), r=String(reply||"");
   if (!r || r.split(/\n+/).filter(Boolean).length>4) return false;
   if (/[\u0900-\u097F]/.test(r)) return false;
-  const roman=/\b(kaisay|kaise|kese|karun|karoon|kya|hai|nahi|batao|kahan)\b/.test(t) && !/[\u0600-\u06FF]/.test(text);
+  const roman=/\b(kaisay|kaise|kese|karun|karoon|kya|hai|nahi|batao|kahan|kab)\b/.test(t) && !/[\u0600-\u06FF]/.test(text);
   if (roman && /[\u0600-\u06FF]/.test(r)) return false;
-  if (/(registration|register|team)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/Register/.test(r);
-  if (/(prize|inaam|gems)/.test(t) && !(settings["tournament.data"]||{}).prize) return /Prize/.test(r)&&/(announce nahi|not announced|abhi nahi)/i.test(r)&&!/\b\d+\s*(gems|rupees|rs|pkr|dollars?)\b/i.test(r);
+  if (/[\u0600-\u06FF]/.test(text) && !/[\u0600-\u06FF]/.test(r)) return false;
+  if (/(admin|approval|approve)/.test(t)) return /Admin Panel/.test(r)&&/(approval|approve|Manage Admins)/i.test(r)&&!/admin password is|password hai/i.test(r);
+  if (/(registration|\bregister\b|team)/.test(t) && !/(registered teams|teams list)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/(Register|2P|4P)/.test(r);
+  if (/(registered teams|teams list)/.test(t)) return /Registered Teams/.test(r)&&/(Sign In|sign in|login)/i.test(r);
+  if (/(prize|inaam|gems)/.test(t)) {
+    if (/\b\d+\s*(gems|rupees|rs|pkr|dollars?|sar|riyal)\b/i.test(r)) return false;
+    if (!(settings["tournament.data"]||{}).prize) return /Prize/.test(r)&&/(announce nahi|not announced|abhi nahi|اعلان نہیں)/i.test(r);
+    return /Prize/.test(r)&&/(Sign In|sign in)/i.test(r);
+  }
+  if (/(schedule|match)/.test(t)) return /Schedule/.test(r);
+  if (/(ranking|rank|win|loss)/.test(t)) return /Ranking/.test(r);
+  if (/(rules|rule)/.test(t)) return /Rules/.test(r);
   if (/(video|upload)/.test(t)) return /Videos/.test(r)&&/Upload/.test(r)&&/admin/i.test(r);
+  if (/(club code|club id|join club)/.test(t)) return /1644607/.test(r);
+  if (/(sign in|login|create account|google|facebook|forgot)/.test(t)) return /(Sign In|Create Account|Google|Forgot Password)/.test(r);
   return true;
 }
 async function aiReply(env, userText, settings = {}) {
+  // Fresh fetch on every Support reply: admin edits to tournament name/details,
+  // Club/VIP type and 2P/4P switches are picked up immediately, never cached.
+  if (env && env.DB) { try { settings = await loadSettings(env); } catch(e) {} }
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Answer ONLY from Facts and CURRENT SITE DATA below. Do not add any word, step, date, prize, link or detail that is not there. If answer is not in Facts/data, say admin will check on Support ticket. Maximum 4 short lines. One step per line. Keep menu and field names exact English: Tournament, Registration, Prize, Videos, Upload, Register, Club/Team Name, Club Code/Serial, Country, Club Level, Player 1-4 / Player 1-2, ID Name, Player ID, Team Name, VIP Group Name.\nLANGUAGE: Reply in visitor language and script only. If visitor writes Roman Urdu, reply simple easy Roman Urdu with common words only: kholo, pehle, login karo, likho, select karo, phir, dabao, hai, nahi, abhi, jab, ayega, optional hai. No fancy words, no rare spelling, no invented words, no Hindi/Devanagari, no Urdu script. Short clear sentences like: 'Tournament > Registration kholo, login ki zaroorat nahi.' 'Prize abhi announce nahi hua.' 'Videos menu kholo, title aur date likho.'\nEXACT TOPICS: Registration = Tournament > Registration, no login needed (guest allowed), choose 4P or 2P; 4P Club Name, Club Code, Country optional, Club Level, Player 1-4 ID Name/Player ID; 2P Team Name, VIP Group Name optional, Country, Player 1-2 ID Name/Player ID; Register; duplicate Player ID blocked across 2P/4P, same name allowed. Prize not set = not announced yet, will come in Prize tab. Video = Videos menu, title/date, Ludo optional, verification, Upload, private admin review, approved Hidden, Show par public.\nNever internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. Facts:\n" + WEBSITE_FACTS + ctx;
+  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password, owner approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + WEBSITE_FACTS + ctx;
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
@@ -508,7 +656,8 @@ var menuOf = (s) => ({
   home: s["menu.home"] !== false,
   videos: s["menu.videos"] !== false,
   support: s["menu.support"] !== false,
-  tournament: s["menu.tournament"] !== false
+  tournament: s["menu.tournament"] !== false,
+  info: s["menu.info"] !== false
 });
 function capsOf(s) {
   const caps = {};
@@ -861,7 +1010,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v80",
+    app_version: "2026-12-28-layout-v81",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1909,11 +2058,12 @@ async function adminTicketReply(env, request, ticketId, replyId) {
 async function adminMenu(env, request, settings) {
   const body = await bodyJson(request);
   const before = menuOf(settings);
-  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament };
+  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament, info: body.info !== false };
   await setSetting(env, "menu.home", after.home, true);
   await setSetting(env, "menu.videos", after.videos, true);
   await setSetting(env, "menu.support", after.support, true);
   await setSetting(env, "menu.tournament", after.tournament, true);
+  await setSetting(env, "menu.info", after.info, true);
   await bumpSettingsVersion(env, settings);
   await activity(env, "menu_toggled", "menu", null, JSON.stringify(before), JSON.stringify(after));
   return json({ menu: after }, 200, NO_STORE);
