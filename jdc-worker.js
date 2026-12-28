@@ -162,7 +162,7 @@ var AI_REFUSAL = "I can only help with this website: Home, Videos upload and app
 var WEBSITE_FACTS = [
   "This is the official website of the 410 JUTTDONTCARE Ludo Star Club.",
   "Home page: club code with a Copy button, announcements, Spotlight, and social links.",
-  "Videos page: visitors upload a video (MP4, WebM or MOV) with their name, a title and the video date. Videos appear publicly only after admin approval. Pending videos are private.",
+  "Videos menu: upload video with title and date; Ludo username/ID is optional. Complete verification, then tap Upload. Video stays private for admin review. Approved video is Hidden by default; it becomes public only when admin taps Show.",
   "Support page: visitors send a support ticket and get a ticket code. They check status and admin replies with that code, and can send a follow-up message.",
   "Support Us: live chat with the club team. It does not give a ticket code.",
   "Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.",
@@ -170,8 +170,10 @@ var WEBSITE_FACTS = [
   "Menu items (Home, Videos, Support, Tournament) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.",
   "Club code is 1644607, shown on Home with Copy.",
   "Login/Register: tap Profile (top corner), one popup with Login/Register tabs. Register with username, email, password, then enter the email code on the separate code screen. Forgot password is beside Register. After login tap your small side avatar for username, Change Photo, Remove Photo, Logout, Switch Account. Photo any size is auto-shrunk (JPG/PNG/WebP).",
-  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration needs login, one account one team, editable once, duplicate club code/player ID blocked. Fields: Club/Team Name, Club Code/Serial, Country optional with flags, Club Level, Player 1-4 each ID Name + ID Code. Registered Teams shows total and serial list. Ranking is Win/Loss + team name + number, Win above Loss.",
-  "Videos: upload privately for admin review, optional Ludo username/ID, verification only on upload. Approved videos are Hidden by default; only admin Show makes them public. Hidden approved video is not public unless admin selects it as Spotlight.",
+  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration exact steps: Tournament > Registration, log in first, fill Club/Team Name, Club Code/Serial, Country (optional), Club Level, Player 1-4 each ID Name and ID Code, then tap Register. One account can register one team. Team can be edited once. Duplicate club code or player ID is blocked. Registered Teams shows total and serial list. Ranking is Win/Loss + team name + number, Win above Loss.",
+  "Prize: use only CURRENT SITE DATA prize. If prize is not set yet, say prize is not announced yet and it will appear in Tournament > Prize tab. Never guess prize, gems, money or date.",
+  "Video exact steps: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. It stays private for admin review. Approved is Hidden by default; public only after admin Show.",
+  "Verification is only on Videos upload, never on Support or Admin login. Hidden approved video is not public unless admin selects it as Spotlight.",
   "Support ticket: Support page, save ticket code, check status/replies and follow up with code. Support Us live chat: floating button, no ticket code, chat stays after refresh.",
   "Social links are on the Home page under Follow Us.",
   "If you do not know the answer from these facts, say the admin will reply on the ticket. Never invent facts, dates, codes or links."
@@ -189,9 +191,9 @@ function smartLocalReply(text, settings = {}) {
     return "\u0648\u06CC\u0688\u06CC\u0648\u0632 \u0635\u0641\u062D\u06D2 \u067E\u0631 \u062C\u0627\u0626\u06CC\u06BA\u060C \u0639\u0646\u0648\u0627\u0646 \u0644\u06A9\u06BE\u06CC\u06BA\u060C \u0648\u06CC\u0688\u06CC\u0648 \u0645\u0646\u062A\u062E\u0628 \u06A9\u0631\u06CC\u06BA\u060C \u062A\u0635\u062F\u06CC\u0642 \u0645\u06A9\u0645\u0644 \u06A9\u0631 \u06A9\u06D2 \u0627\u067E\u0644\u0648\u0688 \u062F\u0628\u0627\u0626\u06CC\u06BA\u06D4\n\u0648\u06CC\u0688\u06CC\u0648 \u0627\u06CC\u0688\u0645\u0646 \u06A9\u06CC \u0645\u0646\u0638\u0648\u0631\u06CC \u06A9\u06D2 \u0628\u0639\u062F \u0639\u0648\u0627\u0645\u06CC \u0646\u0638\u0631 \u0622\u0626\u06D2 \u06AF\u06CC\u06D4";
   }
   if (/(upload|video.*(bhej|lagana|dalna)|bhej.*video)/.test(t)) {
-    return urdu ? "Videos page par jao, title likho, video select karo, verification complete karke Upload dabao.\nVideo admin approval ke baad public dikhegi." : "Go to the Videos page, write a title, select your video, complete verification and tap Upload.\nIt will appear publicly after admin approval.";
+    return urdu ? "Videos menu kholo, title aur date likho. Ludo username/ID optional hai.\nVideo select karo, verification complete karke Upload dabao.\nVideo private admin review mein jayegi.\nApprove ho kar bhi Hidden rahegi, admin Show kare to public hogi." : "Open Videos, add title and date. Ludo username/ID is optional.\nSelect the video, complete verification and tap Upload.\nIt stays private for admin review.\nApproved stays Hidden; public only after admin Show.";
   }
-  if (/(club code|join|joining|shamil|member)/.test(t)) {
+  if (/(club code|shamil|member|club.*join)/.test(t)) {
     return urdu ? `Home page par club code${code ? " " + code : ""} hai, Copy karke Ludo Star mein use karo.
 Masla ho to Support mein Club joining ticket bhejo.` : `Copy the club code${code ? " " + code : ""} from the Home page and use it in Ludo Star.
 For joining problems, send a Club joining support ticket.`;
@@ -206,11 +208,11 @@ For joining problems, send a Club joining support ticket.`;
     return urdu ? "Social links Home page par Follow Us ke neeche hain.\nWahan se club ko follow kar sakte ho." : "Social links are on the Home page under Follow Us.\nYou can follow the club from there.";
   }
   if (/(approve|approval|pending|kab.*dikhe|public)/.test(t)) {
-    return urdu ? "Upload ki hui video pehle private pending rehti hai.\nAdmin approve kare to Club Videos mein public dikhegi." : "Uploaded videos stay private while pending.\nAfter admin approval they appear in Club Videos.";
+    return urdu ? "Video private admin review mein rehti hai.\nApprove ho kar bhi Hidden rahegi.\nAdmin Show kare to hi public hogi." : "The video stays private for admin review.\nApproved stays Hidden by default.\nIt becomes public only after admin Show.";
   }
-  if (/(registration|register|team.*add|join)/.test(t)) return urdu ? "Tournament menu mein Registration kholo, pehle login karo.\nClub/team name, code, country aur 4 players bhar kar Register dabao." : "Open Tournament > Registration and log in first.\nFill club/team name, code, country and 4 players, then tap Register.";
+  if (/(registration|register|team.*(add|register|banana)|tournament.*join)/.test(t)) return urdu ? "Tournament > Registration kholo, pehle login karo.\nClub/Team Name, Club Code/Serial, Country (optional), Club Level likho.\nPlayer 1-4 ka ID Name aur ID Code likho, phir Register dabao.\nEk account se ek team, edit sirf ek dafa, duplicate code/ID block hai." : "Open Tournament > Registration and log in first.\nFill Club/Team Name, Club Code/Serial, Country (optional), Club Level.\nAdd Player 1-4 ID Name and ID Code, then tap Register.\nOne account, one team, one edit; duplicate code/ID is blocked.";
   if (/(ranking|rank|win|loss)/.test(t)) return urdu ? "Ranking Tournament menu ke Ranking tab mein hai.\nWin wali teams upar aur Loss wali neeche dikhti hain." : "Ranking is in Tournament > Ranking.\nWin teams are above Loss teams.";
-  if (/(prize|inaam|gems)/.test(t)) return urdu ? "Prize Tournament menu ke Prize tab mein hai.\nWahan tournament name ke saath prize dikhega." : "Prize is in Tournament > Prize, with the tournament name.";
+  if (/(prize|inaam|gems)/.test(t)) { const pz=(settings["tournament.data"]||{}).prize; if(pz) return urdu ? "Prize Tournament > Prize tab mein hai: "+pz+"\nWahan tournament name ke saath prize dikhega." : "Prize is in Tournament > Prize: "+pz; return urdu ? "Prize abhi announce nahi hua.\nJab announce hoga, Tournament > Prize tab mein ayega." : "Prize is not announced yet.\nIt will appear in Tournament > Prize."; }
   if (/(schedule|match.*kab|date|time)/.test(t)) return urdu ? "Schedule Tournament menu ke Schedule tab mein hai.\nMatch date aur time wahan update hoga." : "Schedule is in Tournament > Schedule with match date and time.";
   return null;
 }
@@ -230,25 +232,36 @@ async function supportContext(env, settings = {}) {
   } catch(e) {}
   return ctx;
 }
+function supportReplyOk(text, reply, settings = {}) {
+  const t=String(text||"").toLowerCase(), r=String(reply||"");
+  if (!r || r.split(/\n+/).filter(Boolean).length>4) return false;
+  if (/[\u0900-\u097F]/.test(r)) return false;
+  const roman=/\b(kaisay|kaise|kese|karun|karoon|kya|hai|nahi|batao|kahan)\b/.test(t) && !/[\u0600-\u06FF]/.test(text);
+  if (roman && /[\u0600-\u06FF]/.test(r)) return false;
+  if (/(registration|register|team)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/login/i.test(r)&&/Register/.test(r);
+  if (/(prize|inaam|gems)/.test(t) && !(settings["tournament.data"]||{}).prize) return /Prize/.test(r)&&/(announce nahi|not announced|abhi nahi)/i.test(r)&&!/\b\d+\s*(gems|rupees|rs|pkr|dollars?)\b/i.test(r);
+  if (/(video|upload)/.test(t)) return /Videos/.test(r)&&/Upload/.test(r)&&/admin/i.test(r);
+  return true;
+}
 async function aiReply(env, userText, settings = {}) {
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Solve the visitor issue clearly step by step. Reply in exactly same language and script as visitor (Roman Urdu->Roman Urdu, English->English, Urdu script->Urdu script). Maximum 4 short lines, each line one clear step or answer. Use full website information and CURRENT SITE DATA below; if name/prize/schedule/rules/ranking not set yet, say clearly it is not announced yet and where it will appear, never invent. Never internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. If issue needs admin action, give exact Support ticket steps and say admin will check. Facts:\n" + WEBSITE_FACTS + ctx;
+  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Answer ONLY from Facts and CURRENT SITE DATA below. Do not add any word, step, date, prize, link or detail that is not there. If answer is not in Facts/data, say admin will check on Support ticket. Maximum 4 short lines. One step per line. Keep menu and field names exact English: Tournament, Registration, Prize, Videos, Upload, Register, Club/Team Name, Club Code/Serial, Country, Club Level, Player 1-4, ID Name, ID Code.\nLANGUAGE: Reply in visitor language and script only. If visitor writes Roman Urdu, reply simple easy Roman Urdu with common words only: kholo, pehle, login karo, likho, select karo, phir, dabao, hai, nahi, abhi, jab, ayega, optional hai. No fancy words, no rare spelling, no invented words, no Hindi/Devanagari, no Urdu script. Short clear sentences like: 'Tournament > Registration kholo, pehle login karo.' 'Prize abhi announce nahi hua.' 'Videos menu kholo, title aur date likho.'\nEXACT TOPICS: Registration = Tournament > Registration, login, Club/Team Name, Club Code/Serial, Country optional, Club Level, Player 1-4 ID Name/Code, Register; one account one team, edit once, duplicate blocked. Prize not set = not announced yet, will come in Prize tab. Video = Videos menu, title/date, Ludo optional, verification, Upload, private admin review, approved Hidden, Show par public.\nNever internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. Facts:\n" + WEBSITE_FACTS + ctx;
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${String(env.OPENAI_API_KEY).trim()}` },
-        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 300, temperature: 0.3, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
+        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 220, temperature: 0.1, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
         signal: AbortSignal.timeout(12e3)
       });
       if (res.ok) {
         const data = await res.json();
         const reply = data?.choices?.[0]?.message?.content?.trim();
-        if (reply) return reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900);
+        const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900):""; if (clean && supportReplyOk(text,clean,settings)) return clean;
       }
     } catch(e) {}
   }
@@ -257,7 +270,7 @@ async function aiReply(env, userText, settings = {}) {
     try {
       const r = await env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys},{role:"user",content:text}], max_tokens:1200 });
       const reply = String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();
-      if (reply) return reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900);
+      const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900):""; if (clean && supportReplyOk(text,clean,settings)) return clean;
     } catch(e) {}
   }
   // 3) Local specific
@@ -822,7 +835,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-28-layout-v60",
+    app_version: "2026-12-28-layout-v61",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
