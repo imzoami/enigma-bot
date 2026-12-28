@@ -1010,7 +1010,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v81",
+    app_version: "2026-12-28-layout-v82",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1354,8 +1354,8 @@ async function addAiReply(env, ticketId, userText, settings) {
     await env.DB.prepare(
       "INSERT INTO ticket_replies (id, ticket_id, sender, body, created_at, updated_at) VALUES (?1, ?2, 'ai', ?3, ?4, ?4)"
     ).bind(uuid(), ticketId, reply, nowSec()).run();
-    return reply;
     await env.DB.prepare("UPDATE support_tickets SET updated_at = ?2 WHERE id = ?1").bind(ticketId, nowSec()).run();
+    return reply;
   } catch {
   }
 }
@@ -1412,7 +1412,8 @@ async function createTicket(env, request, source) {
     }
   }
   if (source === "portal") return json({ status: "open", chat_token: code, ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
-  return json({ ticket_code: code, status: "open" }, 201, NO_STORE);
+  // v82: Support ticket gets the same immediate AI reply as Support Us live chat.
+  return json({ ticket_code: code, status: "open", ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
 }
 async function ticketStatus(env, request, url) {
   const s = await loadSettings(env);
