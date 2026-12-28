@@ -837,7 +837,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v65",
+    app_version: "2026-12-28-layout-v76",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1592,7 +1592,7 @@ async function userLogin(env, request) {
     return err(401, "invalid_login", "Username or password is incorrect.");
   }
   const token = await makeUserSession(env, user);
-  return json({ username: user.username }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
+  return json({ username: user.username, email: user.email || null, photo: user.photo_data || null }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
 
 function b64urlBytes(x){x=x.replace(/-/g,"+").replace(/_/g,"/");while(x.length%4)x+="=";return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
@@ -1616,7 +1616,7 @@ async function userGoogleLogin(env,request){
  const body=await bodyJson(request);
  const claims=await verifyGoogleIdToken(env,body.credential);
  if(!claims)return err(401,"invalid_google_token","Google sign-in could not be verified. Please try again.");
- const email=String(claims.email).toLowerCase();
+ const email=String(claims.email).toLowerCase();let isNew=false;
  let user=await env.DB.prepare("SELECT * FROM users WHERE google_sub=?1").bind(claims.sub).first();
  if(!user)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
  if(user){
@@ -1626,11 +1626,11 @@ async function userGoogleLogin(env,request){
    let base=(String(claims.name||email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
    let username=base;
    for(let i=0;await env.DB.prepare("SELECT id FROM users WHERE lower(username)=lower(?1)").bind(username).first();i++)username=(base.slice(0,18)+String(i+1)).slice(0,24);
-   user={id:uuid(),username,session_version:1};
+   user={id:uuid(),username,email,photo_data:claims.picture||null,session_version:1};isNew=true;
    await env.DB.prepare("INSERT INTO users (id,username,email,google_sub,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?6)").bind(user.id,username,email,claims.sub,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const token=await makeUserSession(env,user);
- return json({username:user.username},200,{...NO_STORE,"set-cookie":userCookie(token)});
+ return json({username:user.username,email:user.email||email,photo:user.photo_data||null,is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
 }
 
 async function userFacebookLogin(env,request){
@@ -1647,7 +1647,7 @@ async function userFacebookLogin(env,request){
  if(!me||String(me.id)!==String(d.user_id))return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
  const email=me.email?String(me.email).toLowerCase():null;
  const picture=me.picture&&me.picture.data&&me.picture.data.url?String(me.picture.data.url):null;
- let user=await env.DB.prepare("SELECT * FROM users WHERE facebook_id=?1").bind(String(me.id)).first();
+ let isNew=false;let user=await env.DB.prepare("SELECT * FROM users WHERE facebook_id=?1").bind(String(me.id)).first();
  if(!user&&email)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
  if(user){
    if(user.facebook_id&&String(user.facebook_id)!==String(me.id))return err(409,"facebook_link_conflict","This email is linked to another Facebook account.");
@@ -1656,19 +1656,19 @@ async function userFacebookLogin(env,request){
    let base=(String(me.name||(email?email.split("@")[0]:"user")).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
    let username=base;
    for(let i=0;await env.DB.prepare("SELECT id FROM users WHERE lower(username)=lower(?1)").bind(username).first();i++)username=(base.slice(0,18)+String(i+1)).slice(0,24);
-   user={id:uuid(),username,session_version:1};
+   user={id:uuid(),username,email,photo_data:picture,session_version:1};isNew=true;
    await env.DB.prepare("INSERT INTO users (id,username,email,facebook_id,photo_data,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)").bind(user.id,username,email,String(me.id),picture,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const session=await makeUserSession(env,user);
- return json({username:user.username},200,{...NO_STORE,"set-cookie":userCookie(session)});
+ return json({username:user.username,email:user.email||email,photo:user.photo_data||picture||null,is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(session)});
 }
 async function userMe(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return json({ user: null }, 200, NO_STORE);
-  const user = await env.DB.prepare("SELECT id, username, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
   if (!user || user.session_version !== data.ver) return json({ user: null }, 200, NO_STORE);
-  return json({ user: { username: user.username, photo: user.photo_data || null } }, 200, NO_STORE);
+  return json({ user: { username: user.username, email: user.email || null, photo: user.photo_data || null } }, 200, NO_STORE);
 }
 async function userResetPassword(env, request) {
   await ensureUsersTable(env);
@@ -1799,7 +1799,7 @@ async function userVerifyRegistration(env, request) {
   }
   await env.DB.prepare("DELETE FROM pending_registrations WHERE id = ?1").bind(row.id).run();
   const token = await makeUserSession(env, user);
-  return json({ username: user.username }, 201, { ...NO_STORE, "set-cookie": userCookie(token) });
+  return json({ username: user.username, email: row.email || null, photo: null }, 201, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
 async function adminTickets(env, url) {
   try {
