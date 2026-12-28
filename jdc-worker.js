@@ -170,7 +170,7 @@ var WEBSITE_FACTS = [
   "Menu items (Home, Videos, Support, Tournament) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.",
   "Club code is 1644607, shown on Home with Copy.",
   "Login/Register: tap Profile (top corner), one popup with Login/Register tabs. Register with username, email, password, then enter the email code on the separate code screen. Forgot password is beside Register. After login tap your small side avatar for username, Change Photo, Remove Photo, Logout, Switch Account. Photo any size is auto-shrunk (JPG/PNG/WebP).",
-  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration exact steps: Tournament > Registration, log in first, fill Club/Team Name, Club Code/Serial, Country (optional), Club Level, Player 1-4 each ID Name and ID Code, then tap Register. One account can register one team. Team can be edited once. Duplicate club code or player ID is blocked. Registered Teams shows total and serial list. Ranking is Win/Loss + team name + number, Win above Loss.",
+  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration exact steps: Tournament > Registration (no login needed), choose 4 Players (4P) or 2 Players (2P) if open. 4P: Club Name, Club Code, Country (optional), Club Level, Player 1-4 each ID Name and Player ID. 2P: Team Name, VIP Group Name (optional), Country, Player 1-2 each ID Name and Player ID. Then tap Register. Guests can register without login. A logged-in account can register one team and edit it once. Duplicate Player ID is blocked across 2P and 4P; same player name is allowed. Duplicate club code is blocked for 4P. Registered Teams and Prize need sign-in; everything else (Home, Videos, Support, Registration, Schedule, Ranking, Rules) is open without login. Registered Teams shows total and serial list after sign-in. Ranking is Win/Loss + team name + number, Win above Loss.",
   "Prize: use only CURRENT SITE DATA prize. If prize is not set yet, say prize is not announced yet and it will appear in Tournament > Prize tab. Never guess prize, gems, money or date.",
   "Video exact steps: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. It stays private for admin review. Approved is Hidden by default; public only after admin Show.",
   "Verification is only on Videos upload, never on Support or Admin login. Hidden approved video is not public unless admin selects it as Spotlight.",
@@ -210,9 +210,9 @@ For joining problems, send a Club joining support ticket.`;
   if (/(approve|approval|pending|kab.*dikhe|public)/.test(t)) {
     return urdu ? "Video private admin review mein rehti hai.\nApprove ho kar bhi Hidden rahegi.\nAdmin Show kare to hi public hogi." : "The video stays private for admin review.\nApproved stays Hidden by default.\nIt becomes public only after admin Show.";
   }
-  if (/(registration|register|team.*(add|register|banana)|tournament.*join)/.test(t)) return urdu ? "Tournament > Registration kholo, pehle login karo.\nClub/Team Name, Club Code/Serial, Country (optional), Club Level likho.\nPlayer 1-4 ka ID Name aur ID Code likho, phir Register dabao.\nEk account se ek team, edit sirf ek dafa, duplicate code/ID block hai." : "Open Tournament > Registration and log in first.\nFill Club/Team Name, Club Code/Serial, Country (optional), Club Level.\nAdd Player 1-4 ID Name and ID Code, then tap Register.\nOne account, one team, one edit; duplicate code/ID is blocked.";
+  if (/(registration|register|team.*(add|register|banana)|tournament.*join)/.test(t)) return urdu ? "Tournament > Registration kholo, login ki zaroorat nahi.\n4 Players (4P) ya 2 Players (2P) choose karo jo open ho.\n4P: Club Name, Club Code, Country, Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Phir Register dabao. Bina login bhi register ho sakta hai, duplicate Player ID block hai." : "Open Tournament > Registration. No login is needed.\nChoose 4 Players (4P) or 2 Players (2P).\n4P: Club Name, Club Code, Country, Club Level, Player 1-4 ID Name + Player ID.\n2P: Team Name, VIP Group Name (optional), Country, Player 1-2 ID Name + Player ID. Then tap Register. Duplicate Player ID is blocked.";
   if (/(ranking|rank|win|loss)/.test(t)) return urdu ? "Ranking Tournament menu ke Ranking tab mein hai.\nWin wali teams upar aur Loss wali neeche dikhti hain." : "Ranking is in Tournament > Ranking.\nWin teams are above Loss teams.";
-  if (/(prize|inaam|gems)/.test(t)) { const pz=(settings["tournament.data"]||{}).prize; if(pz) return urdu ? "Prize Tournament > Prize tab mein hai: "+pz+"\nWahan tournament name ke saath prize dikhega." : "Prize is in Tournament > Prize: "+pz; return urdu ? "Prize abhi announce nahi hua.\nJab announce hoga, Tournament > Prize tab mein ayega." : "Prize is not announced yet.\nIt will appear in Tournament > Prize."; }
+  if (/(prize|inaam|gems)/.test(t)) { const pz=(settings["tournament.data"]||{}).prize; if(pz) return urdu ? "Prize Tournament > Prize tab mein hai.\nDekhne ke liye pehle sign in karo, phir Prize tab kholo." : "Prize is in Tournament > Prize.\nSign in first, then open the Prize tab to view it."; return urdu ? "Prize abhi announce nahi hua.\nJab announce hoga, Tournament > Prize tab mein ayega." : "Prize is not announced yet.\nIt will appear in Tournament > Prize."; }
   if (/(schedule|match.*kab|date|time)/.test(t)) return urdu ? "Schedule Tournament menu ke Schedule tab mein hai.\nMatch date aur time wahan update hoga." : "Schedule is in Tournament > Schedule with match date and time.";
   return null;
 }
@@ -220,13 +220,13 @@ async function supportContext(env, settings = {}) {
   let ctx = "";
   try {
     const td = settings["tournament.data"] || {};
-    ctx += " CURRENT SITE DATA (use only this, never invent): Tournament name=" + JSON.stringify(td.name || "not set yet") + " prize=" + JSON.stringify(td.prize || "not set yet") + " rules=" + JSON.stringify(td.rules || []).slice(0,1200) + " schedule=" + JSON.stringify(td.schedule || []).slice(0,1200) + " ranking=" + JSON.stringify(td.ranking || []).slice(0,1200) + ".";
+    ctx += " CURRENT SITE DATA (use only this, never invent): Tournament name=" + JSON.stringify(td.name || "not set yet") + " prize=login-required-to-view (never disclose prize value in Support)" + " rules=" + JSON.stringify(td.rules || []).slice(0,1200) + " schedule=" + JSON.stringify(td.schedule || []).slice(0,1200) + " ranking=" + JSON.stringify(td.ranking || []).slice(0,1200) + ".";
     ctx += " Menus=" + JSON.stringify(typeof menuOf==="function"?menuOf(settings):{}) + " Club code=1644607.";
     ctx += " Spotlight name=" + JSON.stringify(settings["spotlight.name"]||"") + " description=" + JSON.stringify(settings["spotlight.description"]||"") + ".";
     const socials={facebook:settings["social.facebook_on"]===false?"":settings["social.facebook"]||"",instagram:settings["social.instagram_on"]===false?"":settings["social.instagram"]||"",snapchat:settings["social.snapchat_on"]===false?"":settings["social.snapchat"]||"https://www.snapchat.com/add/jdc410official",whatsapp:settings["social.whatsapp_on"]===true?settings["social.whatsapp"]||"":""};
     ctx += " Socials shown on Home Follow Us=" + JSON.stringify(socials) + " (empty means not shown).";
     if (env.DB) {
-      try { const teams=(await env.DB.prepare("SELECT serial,name,code,country FROM tournament_teams ORDER BY serial LIMIT 200").all()).results||[]; ctx += " Registered teams total=" + teams.length + " list=" + JSON.stringify(teams).slice(0,3000) + "."; } catch(e){}
+      // Registered Teams are login-only: never put the teams list in Support context.
       try { const ann=(await env.DB.prepare("SELECT title,body FROM announcements WHERE is_active=1 ORDER BY sort_order ASC, created_at DESC LIMIT 20").all()).results||[]; ctx += " Announcements=" + JSON.stringify(ann).slice(0,2000) + "."; } catch(e){}
     }
   } catch(e) {}
@@ -238,7 +238,7 @@ function supportReplyOk(text, reply, settings = {}) {
   if (/[\u0900-\u097F]/.test(r)) return false;
   const roman=/\b(kaisay|kaise|kese|karun|karoon|kya|hai|nahi|batao|kahan)\b/.test(t) && !/[\u0600-\u06FF]/.test(text);
   if (roman && /[\u0600-\u06FF]/.test(r)) return false;
-  if (/(registration|register|team)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/login/i.test(r)&&/Register/.test(r);
+  if (/(registration|register|team)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/Register/.test(r);
   if (/(prize|inaam|gems)/.test(t) && !(settings["tournament.data"]||{}).prize) return /Prize/.test(r)&&/(announce nahi|not announced|abhi nahi)/i.test(r)&&!/\b\d+\s*(gems|rupees|rs|pkr|dollars?)\b/i.test(r);
   if (/(video|upload)/.test(t)) return /Videos/.test(r)&&/Upload/.test(r)&&/admin/i.test(r);
   return true;
@@ -248,7 +248,7 @@ async function aiReply(env, userText, settings = {}) {
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Answer ONLY from Facts and CURRENT SITE DATA below. Do not add any word, step, date, prize, link or detail that is not there. If answer is not in Facts/data, say admin will check on Support ticket. Maximum 4 short lines. One step per line. Keep menu and field names exact English: Tournament, Registration, Prize, Videos, Upload, Register, Club/Team Name, Club Code/Serial, Country, Club Level, Player 1-4, ID Name, ID Code.\nLANGUAGE: Reply in visitor language and script only. If visitor writes Roman Urdu, reply simple easy Roman Urdu with common words only: kholo, pehle, login karo, likho, select karo, phir, dabao, hai, nahi, abhi, jab, ayega, optional hai. No fancy words, no rare spelling, no invented words, no Hindi/Devanagari, no Urdu script. Short clear sentences like: 'Tournament > Registration kholo, pehle login karo.' 'Prize abhi announce nahi hua.' 'Videos menu kholo, title aur date likho.'\nEXACT TOPICS: Registration = Tournament > Registration, login, Club/Team Name, Club Code/Serial, Country optional, Club Level, Player 1-4 ID Name/Code, Register; one account one team, edit once, duplicate blocked. Prize not set = not announced yet, will come in Prize tab. Video = Videos menu, title/date, Ludo optional, verification, Upload, private admin review, approved Hidden, Show par public.\nNever internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. Facts:\n" + WEBSITE_FACTS + ctx;
+  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Answer ONLY from Facts and CURRENT SITE DATA below. Do not add any word, step, date, prize, link or detail that is not there. If answer is not in Facts/data, say admin will check on Support ticket. Maximum 4 short lines. One step per line. Keep menu and field names exact English: Tournament, Registration, Prize, Videos, Upload, Register, Club/Team Name, Club Code/Serial, Country, Club Level, Player 1-4 / Player 1-2, ID Name, Player ID, Team Name, VIP Group Name.\nLANGUAGE: Reply in visitor language and script only. If visitor writes Roman Urdu, reply simple easy Roman Urdu with common words only: kholo, pehle, login karo, likho, select karo, phir, dabao, hai, nahi, abhi, jab, ayega, optional hai. No fancy words, no rare spelling, no invented words, no Hindi/Devanagari, no Urdu script. Short clear sentences like: 'Tournament > Registration kholo, login ki zaroorat nahi.' 'Prize abhi announce nahi hua.' 'Videos menu kholo, title aur date likho.'\nEXACT TOPICS: Registration = Tournament > Registration, no login needed (guest allowed), choose 4P or 2P; 4P Club Name, Club Code, Country optional, Club Level, Player 1-4 ID Name/Player ID; 2P Team Name, VIP Group Name optional, Country, Player 1-2 ID Name/Player ID; Register; duplicate Player ID blocked across 2P/4P, same name allowed. Prize not set = not announced yet, will come in Prize tab. Video = Videos menu, title/date, Ludo optional, verification, Upload, private admin review, approved Hidden, Show par public.\nNever internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. Facts:\n" + WEBSITE_FACTS + ctx;
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
@@ -672,7 +672,7 @@ async function cleanupExpiredUploads(env, limit = 5) {
 }
 async function ensureTeamsTable(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tournament_teams (id TEXT PRIMARY KEY, serial INTEGER NOT NULL UNIQUE, club_name TEXT NOT NULL, club_code TEXT NOT NULL, club_level TEXT, country TEXT, players_json TEXT NOT NULL, edit_code_hash TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`).run();
-  for (const col of ["owner_user_id TEXT", "edit_count INTEGER NOT NULL DEFAULT 0"]) {
+  for (const col of ["owner_user_id TEXT", "edit_count INTEGER NOT NULL DEFAULT 0", "vip_group TEXT", "player_count INTEGER NOT NULL DEFAULT 4"]) {
     try {
       await env.DB.prepare(`ALTER TABLE tournament_teams ADD COLUMN ${col}`).run();
     } catch {
@@ -689,27 +689,47 @@ function safePlayers(text) {
     return [];
   }
 }
-var teamView = (r) => ({ serial: r.serial, name: r.club_name, code: r.club_code, level: r.club_level, country: r.country, players: safePlayers(r.players_json), created_at: r.created_at });
+var teamView = (r) => { const players = safePlayers(r.players_json); const count = Number(r.player_count) === 2 || Number(r.player_count) === 4 ? Number(r.player_count) : (players.length === 2 ? 2 : 4); return { serial: r.serial, name: r.club_name, code: r.club_code, level: r.club_level, country: r.country, vip_group: r.vip_group || "", player_count: count, mode: count + "P", players, created_at: r.created_at }; };
 async function listTeams(env) {
   await ensureTeamsTable(env);
   const { results } = await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial ASC").all();
   return results.map(teamView);
 }
 var idKey = (v) => String(v ?? "").toLowerCase().replace(/\s+/g, "");
+function teamSizeOf(b) {
+  const raw = b && (b.player_count ?? b.size ?? b.mode);
+  if (raw === undefined || raw === null || raw === "") {
+    const n = Array.isArray(b && b.players) ? b.players.length : 4;
+    return n === 2 ? 2 : 4;
+  }
+  const s = String(raw).trim().toUpperCase().replace(/\s+/g, "");
+  if (s === "2" || s === "2P" || s === "2PLAYERS") return 2;
+  if (s === "4" || s === "4P" || s === "4PLAYERS") return 4;
+  return 0;
+}
 function readTeam(b) {
+  b = b || {};
   const text = (v, max) => cleanStr(v, max);
-  const players = (Array.isArray(b.players) ? b.players.slice(0, 4) : []).map((p) => ({ name: text(p && p.name, 60), code: text(p && p.code, 30) }));
-  const team = { club: text(b.club, 80), code: text(b.code, 30), level: text(b.level, 30), country: text(b.country, 60), players };
-  if (!idKey(team.club) || !idKey(team.code)) return { error: err(400, "invalid_team", "Club name and club code are required.") };
-  if (players.length !== 4 || players.some((p) => !p.name || !idKey(p.code))) return { error: err(400, "invalid_players", "Please enter the ID name and ID code for all 4 players.") };
-  if (new Set(players.map((p) => idKey(p.code))).size !== 4) return { error: err(400, "duplicate_player", "The same player ID cannot be used twice in one team.") };
+  const size = teamSizeOf(b);
+  if (!size) return { error: err(400, "invalid_team_size", "Please choose 2 Players (2P) or 4 Players (4P).") };
+  const players = (Array.isArray(b.players) ? b.players.slice(0, size) : []).map((p) => ({ name: text(p && p.name, 60), code: text(p && (p.code ?? p.player_id), 30) }));
+  const team = { club: text(b.club ?? b.team_name ?? b.name, 80), code: size === 4 ? text(b.code, 30) : "", level: size === 4 ? text(b.level, 30) : "", country: text(b.country, 60), vip_group: size === 2 ? text(b.vip_group, 80) : text(b.vip_group, 80), player_count: size, mode: size + "P", players };
+  if (!idKey(team.club)) return { error: err(400, "invalid_team", size === 2 ? "Team Name is required." : "Club name is required.") };
+  if (size === 4 && !idKey(team.code)) return { error: err(400, "invalid_team", "Club code is required for 4P registration.") };
+  if (players.length !== size || players.some((p) => !p.name || !idKey(p.code))) return { error: err(400, "invalid_players", `Please enter the ID Name and Player ID for all ${size} players.`) };
+  // Duplicate Player ID blocked within the team; same ID Name is allowed.
+  if (new Set(players.map((p) => idKey(p.code))).size !== size) return { error: err(400, "duplicate_player", "The same Player ID cannot be used twice in one team.") };
   return { team };
 }
+var regEnabled = (s, size) => size === 2 ? s["reg_2p_enabled"] !== false : s["reg_4p_enabled"] !== false;
 var SQL_KEY = (x) => `replace(lower(${x}), ' ', '')`;
-// True when another team already uses this club code (?1) or any of the player IDs (?2..?5). ?6 = id of the team being saved.
-var TEAM_CONFLICT = `EXISTS (SELECT 1 FROM tournament_teams t WHERE t.id <> ?6 AND (${SQL_KEY("t.club_code")} = ?1 OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.players_json) THEN t.players_json ELSE '[]' END) p WHERE ${SQL_KEY("json_extract(p.value, '$.code')")} IN (?2, ?3, ?4, ?5))))`;
-var teamKeys = (team, id) => [idKey(team.code), ...team.players.map((p) => idKey(p.code)), id];
-var alreadyRegistered = () => err(409, "already_registered", "Already registered: this club code or player ID belongs to another team.");
+// True when another team (2P or 4P) already uses this club code (?1, 4P only;
+// empty code never conflicts, so 2P teams do not block each other) or any of
+// the Player IDs (?2..?5, padded with '' for 2P). ?6 = id of the team being saved.
+// Player IDs are checked against every player of every other team, any size.
+var TEAM_CONFLICT = `EXISTS (SELECT 1 FROM tournament_teams t WHERE t.id <> ?6 AND ((?1 <> '' AND ${SQL_KEY("t.club_code")} = ?1) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.players_json) THEN t.players_json ELSE '[]' END) p WHERE ${SQL_KEY("json_extract(p.value, '$.code')")} <> '' AND ${SQL_KEY("json_extract(p.value, '$.code')")} IN (?2, ?3, ?4, ?5))))`;
+var teamKeys = (team, id) => [idKey(team.code), ...[...team.players.map((p) => idKey(p.code)), "", "", "", ""].slice(0, 4), id];
+var alreadyRegistered = () => err(409, "already_registered", "Already registered: this club code or Player ID belongs to another team.");
 async function currentUser(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
@@ -725,24 +745,50 @@ async function myTeam(env, request) {
   const row = await env.DB.prepare("SELECT * FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
   return json({ team: row ? { ...teamView(row), can_edit: row.edit_count < 1 } : null }, 200, NO_STORE);
 }
+async function canViewGated(env, request, settings) {
+  // Registered Teams + Prize are login-only. A signed-in user or the admin
+  // session can view them; guests cannot. Everything else stays public.
+  if (await currentUser(env, request)) return true;
+  const st = settings || await loadSettings(env);
+  const session = await readSession(env, parseCookies(request).jdc_session, Number(st["admin.session_version"]) || 1);
+  return !!session;
+}
+async function gatedTeams(env, request) {
+  const st = await loadSettings(env);
+  if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
+  if (!await canViewGated(env, request, st)) return err(401, "login_required", "Please sign in to view Registered Teams.");
+  return json({ teams_list: await listTeams(env) }, 200, NO_STORE);
+}
+async function gatedPrize(env, request) {
+  const st = await loadSettings(env);
+  if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
+  if (!await canViewGated(env, request, st)) return err(401, "login_required", "Please sign in to view Prize.");
+  const td = st["tournament.data"] || {};
+  return json({ name: td.name || "", prize: td.prize || "" }, 200, NO_STORE);
+}
 async function registerTeam(env, request) {
   const st = await loadSettings(env);
   if (!menuOf(st).tournament) return err(403, "tournament_closed", "Tournament is closed.");
+  // Guest registration is allowed (2P and 4P): no login required.
+  // A logged-in user keeps the one-account-one-team rule; guests have no
+  // owner account, so that rule does not apply to them.
   const user = await currentUser(env, request);
-  if (!user) return loginNeeded();
   const { team, error } = readTeam(await bodyJson(request));
   if (error) return error;
+  if (!regEnabled(st, team.player_count)) return err(403, "registration_closed", team.player_count === 2 ? "2P registration is currently closed." : "4P registration is currently closed.");
   await ensureTeamsTable(env);
-  const mine = () => env.DB.prepare("SELECT serial FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
-  if (await mine()) return err(409, "already_registered", "You have already registered a team.");
+  if (user) {
+    const mine = await env.DB.prepare("SELECT serial FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
+    if (mine) return err(409, "already_registered", "You have already registered a team.");
+  }
   const id = uuid();
   const now = nowSec();
   const row = await env.DB.prepare(
-    `INSERT INTO tournament_teams (id, serial, club_name, club_code, club_level, country, players_json, edit_code_hash, owner_user_id, edit_count, created_at, updated_at)
-     SELECT ?6, (SELECT COALESCE(MAX(serial), 0) + 1 FROM tournament_teams), ?7, ?8, ?9, ?10, ?11, '', ?12, 0, ?13, ?13
+    `INSERT INTO tournament_teams (id, serial, club_name, club_code, club_level, country, players_json, edit_code_hash, owner_user_id, edit_count, created_at, updated_at, vip_group, player_count)
+     SELECT ?6, (SELECT COALESCE(MAX(serial), 0) + 1 FROM tournament_teams), ?7, ?8, ?9, ?10, ?11, '', ?12, 0, ?13, ?13, ?14, ?15
      WHERE NOT ${TEAM_CONFLICT}
      RETURNING serial`
-  ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user.id, now).first();
+  ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user ? user.id : null, now, team.vip_group, team.player_count).first();
   if (!row) return alreadyRegistered();
   return json({ ok: true, serial: row.serial }, 201, NO_STORE);
 }
@@ -759,7 +805,12 @@ async function editTeam(env, request, serial, admin = false) {
   if (!row) return err(404, "not_found", "Team not found.");
   if (!admin && row.owner_user_id !== user.id) return err(403, "not_your_team", "You can edit only your own team.");
   if (!admin && row.edit_count >= 1) return err(403, "edit_used", "You have already used your one edit. Please contact the admin.");
-  const { team, error } = readTeam(await bodyJson(request));
+  const editBody = await bodyJson(request);
+  const existingSize = Number(row.player_count) === 2 || safePlayers(row.players_json).length === 2 ? 2 : 4;
+  // A player edit keeps the team's own size (2P stays 2P, 4P stays 4P);
+  // admin may send an explicit size, otherwise the existing size is kept.
+  if (!admin || editBody.player_count === undefined && editBody.size === undefined && editBody.mode === undefined) editBody.player_count = existingSize;
+  const { team, error } = readTeam(editBody);
   if (error) return error;
   const now = nowSec();
   const by = admin ? "admin" : user.username;
@@ -771,8 +822,8 @@ async function editTeam(env, request, serial, admin = false) {
        SELECT ?7, ?6, ?8, ?9, ?10 FROM tournament_teams WHERE ${allowed}`
     ).bind(...keys, uuid(), JSON.stringify(teamView(row)), by, now),
     env.DB.prepare(
-      `UPDATE tournament_teams SET club_name = ?7, club_code = ?8, club_level = ?9, country = ?10, players_json = ?11, updated_at = ?12, edit_count = edit_count + ?13 WHERE ${allowed}`
-    ).bind(...keys, team.club, team.code, team.level, team.country, JSON.stringify(team.players), now, admin ? 0 : 1)
+      `UPDATE tournament_teams SET club_name = ?7, club_code = ?8, club_level = ?9, country = ?10, players_json = ?11, updated_at = ?12, edit_count = edit_count + ?13, vip_group = ?14, player_count = ?15 WHERE ${allowed}`
+    ).bind(...keys, team.club, team.code, team.level, team.country, JSON.stringify(team.players), now, admin ? 0 : 1, team.vip_group, team.player_count)
   ]);
   if (!updated.meta.changes) return alreadyRegistered();
   return json({ ok: true }, 200, NO_STORE);
@@ -812,6 +863,9 @@ async function publicBootstrap(env, request) {
     ).bind(s["spotlight.video_id"]).first();
     if (v) spotlightVideo = { ...v, url: `/media/${v.id}` };
   }
+  const canViewGatedData = await canViewGated(env, request, s);
+  const tourData = { ...(s["tournament.data"] || {}) };
+  if (!canViewGatedData) delete tourData.prize;
   const payload = {
     site: {
       title: s["site.title"] || "410 JUTTDONTCARE",
@@ -833,11 +887,12 @@ async function publicBootstrap(env, request) {
       video: s["spotlight.file_key"] ? null : spotlightVideo
     } : { name: "", description: "", image_url: "", media: null, video: null },
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
-    tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
+    registration: { reg_4p_enabled: s["reg_4p_enabled"] !== false, reg_2p_enabled: s["reg_2p_enabled"] !== false },
+    tournament: menu.tournament ? { ...tourData, prize: canViewGatedData ? (tourData.prize || "") : "", reg_4p_enabled: s["reg_4p_enabled"] !== false, reg_2p_enabled: s["reg_2p_enabled"] !== false, teams_locked: !canViewGatedData, prize_locked: !canViewGatedData, teams_list: canViewGatedData ? await listTeams(env) : [] } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v78",
+    app_version: "2026-12-28-layout-v79",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1292,7 +1347,7 @@ async function ticketFollowUp(env, request) {
 }
 
 async function ensureAiQueue(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_manager_queue (id TEXT PRIMARY KEY, source TEXT, instruction TEXT, provider TEXT, summary TEXT, action_json TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)").run();}
-async function duplicateReport(env){try{await ensureTeamsTable(env);const {results}=await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial").all();const seen=new Map(),out=[];for(const r of results){const keys=[["club code",r.club_code],...safePlayers(r.players_json).map(p=>["player ID",p.code])];for(const [kind,v] of keys){const k=kind+":"+idKey(v);if(!idKey(v))continue;if(seen.has(k))out.push(`Duplicate ${kind} ${v}: team #${seen.get(k)} and #${r.serial}`);else seen.set(k,r.serial);}if(safePlayers(r.players_json).length!==4)out.push(`Team #${r.serial} does not have 4 players.`);}return out;}catch{return[];}}
+async function duplicateReport(env){try{await ensureTeamsTable(env);const {results}=await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial").all();const seen=new Map(),out=[];for(const r of results){const keys=[["club code",r.club_code],...safePlayers(r.players_json).map(p=>["player ID",p.code])];for(const [kind,v] of keys){const k=kind+":"+idKey(v);if(!idKey(v))continue;if(seen.has(k))out.push(`Duplicate ${kind} ${v}: team #${seen.get(k)} and #${r.serial}`);else seen.set(k,r.serial);}if(![2,4].includes(safePlayers(r.players_json).length))out.push(`Team #${r.serial} does not have 2 or 4 players.`);}return out;}catch{return[];}}
 function parseAiAction(text){try{const m=String(text).match(/\{[\s\S]*\}/);const j=JSON.parse(m?m[0]:text);const allowed=["tournament_update","announcement","support_reply","report_only","none"];if(!allowed.includes(j.action?.type))j.action={type:"report_only",data:{text:String(j.summary||text).slice(0,1000)}};return {summary:String(j.summary||"AI preview ready.").slice(0,1000),action:j.action};}catch{return {summary:String(text).slice(0,1000),action:{type:"report_only",data:{text:String(text).slice(0,1000)}}};}}
 async function aiManagerCall(env,instruction){let ctx="";try{const rows=(await env.DB.prepare("SELECT * FROM tournament_teams ORDER BY serial").all()).results||[];const st=await loadSettings(env);ctx=" FULL CURRENT DATA. Tournament: "+JSON.stringify(st["tournament.data"]||{}).slice(0,1500)+" Registered teams total "+rows.length+": "+JSON.stringify(rows).slice(0,6000);const vids=(await env.DB.prepare("SELECT id,title,ludo_username,video_date,status,is_public,created_at FROM videos ORDER BY created_at DESC LIMIT 50").all()).results||[];ctx+=" Videos: "+JSON.stringify(vids).slice(0,4000);const ann=(await env.DB.prepare("SELECT title,body FROM announcements WHERE is_active=1 LIMIT 20").all()).results||[];ctx+=" Announcements: "+JSON.stringify(ann).slice(0,1500);ctx+=" Spotlight video_id: "+(st["spotlight.video_id"]||"none");const sup=(await env.DB.prepare("SELECT category,status,COUNT(*) c FROM support_tickets GROUP BY category,status").all()).results||[];ctx+=" Support summary: "+JSON.stringify(sup);}catch(e){}
  const system="You are AI Manager for a Ludo Star club website. Reply ONLY JSON: {\"summary\":\"...\",\"action\":{\"type\":\"tournament_update|announcement|support_reply|spotlight_video|report_only|none\",\"data\":{}}}. tournament_update data may contain name,prize,rules(array),schedule(array of date,time,match),ranking(array of result Win/Loss,number,name). announcement data title,body. support_reply data text in visitor language. spotlight_video data video_id (exact id from Videos list, approved only), name, description. When user says make that game/date approved video spotlight, pick matching approved video from data. Never delete, publish video, change password/settings. Do not invent prize/rules if not given. Summary in same language/script as instruction. Use current data given, never ask user for teams data."+ctx;
@@ -1938,6 +1993,8 @@ async function adminSettingsGet(env, settings) {
       "social.whatsapp_on": settings["social.whatsapp_on"] === true,
       "support.categories": settings["support.categories"] || [],
       "tournament.data": settings["tournament.data"] || null,
+      "reg_4p_enabled": settings["reg_4p_enabled"] !== false,
+      "reg_2p_enabled": settings["reg_2p_enabled"] !== false,
       menu: menuOf(settings),
       caps
     }
@@ -1961,6 +2018,8 @@ async function adminSettingsPut(env, request, settings) {
       if (!Array.isArray(value) || value.length === 0 || value.length > 10 || value.some((c) => typeof c !== "string" || !c.trim() || c.length > 60)) {
         return err(400, "invalid_categories", "Categories must be a list of short names.");
       }
+    } else if (key === "reg_4p_enabled" || key === "reg_2p_enabled") {
+      if (typeof value !== "boolean") return err(400, "invalid_registration_setting", "Registration on/off must be true or false.");
     } else if (key === "tournament.data") {
       if (!value || typeof value !== "object" || JSON.stringify(value).length > 2e4) return err(400, "invalid_tournament", "Tournament data is invalid.");
     } else if (key in CAP_DEFS) {
@@ -2420,6 +2479,8 @@ var index_default = {
       if (path === "/api/user/photo" && (method === "POST" || method === "DELETE")) return await userPhoto(env, request);
       if (path === "/api/user/logout" && method === "POST") return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
       if (path === "/api/tournament/mine" && method === "GET") return await myTeam(env, request);
+      if (path === "/api/tournament/teams" && method === "GET") return await gatedTeams(env, request);
+      if (path === "/api/tournament/prize" && method === "GET") return await gatedPrize(env, request);
       if (path === "/api/tournament/teams" && method === "POST") return await registerTeam(env, request);
       m = /^\/api\/tournament\/teams\/(\d+)\/edit$/.exec(path);
       if (m && method === "POST") return await editTeam(env, request, m[1], false);
