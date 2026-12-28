@@ -835,7 +835,9 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-28-layout-v61",
+    google_client_id: googleClientId(env),
+    facebook_app_id: env.FACEBOOK_APP_ID || "",
+    app_version: "2026-12-28-layout-v65",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1537,6 +1539,10 @@ async function ensureUsersTable(env) {
     await env.DB.prepare("ALTER TABLE users ADD COLUMN email TEXT").run();
   } catch {
   }
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN google_sub TEXT").run(); } catch {}
+  await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL").run();
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN facebook_id TEXT").run(); } catch {}
+  await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS users_facebook_id ON users (facebook_id) WHERE facebook_id IS NOT NULL").run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS password_reset_codes (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
     expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -1587,6 +1593,74 @@ async function userLogin(env, request) {
   }
   const token = await makeUserSession(env, user);
   return json({ username: user.username }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
+}
+
+function b64urlBytes(x){x=x.replace(/-/g,"+").replace(/_/g,"/");while(x.length%4)x+="=";return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
+const DEFAULT_GOOGLE_CLIENT_ID = "431368375110-rem41432e7kcnlmesd9652e8t5d734ef.apps.googleusercontent.com";
+function googleClientId(env){ return (env && env.GOOGLE_CLIENT_ID) || DEFAULT_GOOGLE_CLIENT_ID; }
+async function verifyGoogleIdToken(env,token){
+ if(!googleClientId(env))return null;
+ const parts=String(token||"").split(".");if(parts.length!==3)return null;
+ let head,payload;try{head=JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));payload=JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));}catch{return null;}
+ if(head.alg!=="RS256"||!head.kid)return null;
+ if(payload.aud!==googleClientId(env)||!["accounts.google.com","https://accounts.google.com"].includes(payload.iss)||!payload.exp||payload.exp<nowSec()||payload.email_verified!==true&&payload.email_verified!=="true"||!payload.sub||!payload.email)return null;
+ const jwks=await (await fetch("https://www.googleapis.com/oauth2/v3/certs")).json();
+ const jwk=(jwks.keys||[]).find(k=>k.kid===head.kid);if(!jwk)return null;
+ const key=await crypto.subtle.importKey("jwk",jwk,{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
+ const ok=await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,b64urlBytes(parts[2]),new TextEncoder().encode(parts[0]+"."+parts[1]));
+ return ok?payload:null;
+}
+async function userGoogleLogin(env,request){
+ await ensureUsersTable(env);
+ if(!googleClientId(env))return err(503,"google_not_configured","Google sign-in is not available yet.");
+ const body=await bodyJson(request);
+ const claims=await verifyGoogleIdToken(env,body.credential);
+ if(!claims)return err(401,"invalid_google_token","Google sign-in could not be verified. Please try again.");
+ const email=String(claims.email).toLowerCase();
+ let user=await env.DB.prepare("SELECT * FROM users WHERE google_sub=?1").bind(claims.sub).first();
+ if(!user)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
+ if(user){
+   if(user.google_sub&&user.google_sub!==claims.sub)return err(409,"google_link_conflict","This email is linked to another Google account.");
+   if(!user.google_sub)await env.DB.prepare("UPDATE users SET google_sub=?2,email=COALESCE(email,?3),updated_at=?4 WHERE id=?1").bind(user.id,claims.sub,email,nowSec()).run();
+ }else{
+   let base=(String(claims.name||email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
+   let username=base;
+   for(let i=0;await env.DB.prepare("SELECT id FROM users WHERE lower(username)=lower(?1)").bind(username).first();i++)username=(base.slice(0,18)+String(i+1)).slice(0,24);
+   user={id:uuid(),username,session_version:1};
+   await env.DB.prepare("INSERT INTO users (id,username,email,google_sub,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?6)").bind(user.id,username,email,claims.sub,await hashUserPassword(uuid()+uuid()),nowSec()).run();
+ }
+ const token=await makeUserSession(env,user);
+ return json({username:user.username},200,{...NO_STORE,"set-cookie":userCookie(token)});
+}
+
+async function userFacebookLogin(env,request){
+ await ensureUsersTable(env);
+ if(!env.FACEBOOK_APP_ID||!env.FACEBOOK_APP_SECRET)return err(503,"facebook_not_configured","Facebook sign-in is not available yet.");
+ const body=await bodyJson(request);const token=String(body.access_token||"");
+ if(!token||token.length>2000)return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
+ const appToken=env.FACEBOOK_APP_ID+"|"+env.FACEBOOK_APP_SECRET;
+ const debugUrl="https://graph.facebook.com/debug_token?input_token="+encodeURIComponent(token)+"&access_token="+encodeURIComponent(appToken);
+ let debug;try{debug=await (await fetch(debugUrl)).json();}catch{return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
+ const d=debug&&debug.data;
+ if(!d||d.is_valid!==true||String(d.app_id)!==String(env.FACEBOOK_APP_ID)||!d.user_id||(d.expires_at&&d.expires_at<nowSec()))return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
+ let me;try{me=await (await fetch("https://graph.facebook.com/me?fields=id,name,email,picture.type(large)&access_token="+encodeURIComponent(token))).json();}catch{return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
+ if(!me||String(me.id)!==String(d.user_id))return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
+ const email=me.email?String(me.email).toLowerCase():null;
+ const picture=me.picture&&me.picture.data&&me.picture.data.url?String(me.picture.data.url):null;
+ let user=await env.DB.prepare("SELECT * FROM users WHERE facebook_id=?1").bind(String(me.id)).first();
+ if(!user&&email)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
+ if(user){
+   if(user.facebook_id&&String(user.facebook_id)!==String(me.id))return err(409,"facebook_link_conflict","This email is linked to another Facebook account.");
+   await env.DB.prepare("UPDATE users SET facebook_id=?2,email=COALESCE(email,?3),photo_data=COALESCE(photo_data,?4),updated_at=?5 WHERE id=?1").bind(user.id,String(me.id),email,picture,nowSec()).run();
+ }else{
+   let base=(String(me.name||(email?email.split("@")[0]:"user")).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
+   let username=base;
+   for(let i=0;await env.DB.prepare("SELECT id FROM users WHERE lower(username)=lower(?1)").bind(username).first();i++)username=(base.slice(0,18)+String(i+1)).slice(0,24);
+   user={id:uuid(),username,session_version:1};
+   await env.DB.prepare("INSERT INTO users (id,username,email,facebook_id,photo_data,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)").bind(user.id,username,email,String(me.id),picture,await hashUserPassword(uuid()+uuid()),nowSec()).run();
+ }
+ const session=await makeUserSession(env,user);
+ return json({username:user.username},200,{...NO_STORE,"set-cookie":userCookie(session)});
 }
 async function userMe(env, request) {
   await ensureUsersTable(env);
@@ -2336,6 +2410,8 @@ var index_default = {
       }
       if (path === "/api/user/register" && method === "POST") return await userRegister(env, request);
       if (path === "/api/user/login" && method === "POST") return await userLogin(env, request);
+      if (path === "/api/user/google" && method === "POST") return await userGoogleLogin(env, request);
+      if (path === "/api/user/facebook" && method === "POST") return await userFacebookLogin(env, request);
       if (path === "/api/user/me" && method === "GET") return await userMe(env, request);
       if (path === "/api/user/reset-password" && method === "POST") return await userResetPassword(env, request);
       if (path === "/api/user/verify-registration" && method === "POST") return await userVerifyRegistration(env, request);
