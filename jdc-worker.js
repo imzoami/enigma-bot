@@ -167,7 +167,12 @@ var WEBSITE_FACTS = [
   "Support Us: live chat with the club team. It does not give a ticket code.",
   "Joining the club: copy the club code from the Home page and use it in Ludo Star. For joining problems, send a Support ticket in the Club joining category.",
   "Announcements and Spotlight are posted by the admin on the Home page.",
-  "Menu items (Home, Videos, Support) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.",
+  "Menu items (Home, Videos, Support, Tournament) can be switched on or off by the admin; a closed page means that section is temporarily unavailable.",
+  "Club code is 1644607, shown on Home with Copy.",
+  "Login/Register: tap Profile (top corner), one popup with Login/Register tabs. Register with username, email, password, then enter the email code on the separate code screen. Forgot password is beside Register. After login tap your small side avatar for username, Change Photo, Remove Photo, Logout, Switch Account. Photo any size is auto-shrunk (JPG/PNG/WebP).",
+  "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration needs login, one account one team, editable once, duplicate club code/player ID blocked. Fields: Club/Team Name, Club Code/Serial, Country optional with flags, Club Level, Player 1-4 each ID Name + ID Code. Registered Teams shows total and serial list. Ranking is Win/Loss + team name + number, Win above Loss.",
+  "Videos: upload privately for admin review, optional Ludo username/ID, verification only on upload. Approved videos are Hidden by default; only admin Show makes them public. Hidden approved video is not public unless admin selects it as Spotlight.",
+  "Support ticket: Support page, save ticket code, check status/replies and follow up with code. Support Us live chat: floating button, no ticket code, chat stays after refresh.",
   "Social links are on the Home page under Follow Us.",
   "If you do not know the answer from these facts, say the admin will reply on the ticket. Never invent facts, dates, codes or links."
 ].join("\n");
@@ -209,45 +214,54 @@ For joining problems, send a Club joining support ticket.`;
   if (/(schedule|match.*kab|date|time)/.test(t)) return urdu ? "Schedule Tournament menu ke Schedule tab mein hai.\nMatch date aur time wahan update hoga." : "Schedule is in Tournament > Schedule with match date and time.";
   return null;
 }
+async function supportContext(env, settings = {}) {
+  let ctx = "";
+  try {
+    const td = settings["tournament.data"] || {};
+    ctx += " CURRENT SITE DATA (use only this, never invent): Tournament name=" + JSON.stringify(td.name || "not set yet") + " prize=" + JSON.stringify(td.prize || "not set yet") + " rules=" + JSON.stringify(td.rules || []).slice(0,1200) + " schedule=" + JSON.stringify(td.schedule || []).slice(0,1200) + " ranking=" + JSON.stringify(td.ranking || []).slice(0,1200) + ".";
+    ctx += " Menus=" + JSON.stringify(typeof menuOf==="function"?menuOf(settings):{}) + " Club code=1644607.";
+    ctx += " Spotlight name=" + JSON.stringify(settings["spotlight.name"]||"") + " description=" + JSON.stringify(settings["spotlight.description"]||"") + ".";
+    const socials={facebook:settings["social.facebook_on"]===false?"":settings["social.facebook"]||"",instagram:settings["social.instagram_on"]===false?"":settings["social.instagram"]||"",snapchat:settings["social.snapchat_on"]===false?"":settings["social.snapchat"]||"https://www.snapchat.com/add/jdc410official",whatsapp:settings["social.whatsapp_on"]===true?settings["social.whatsapp"]||"":""};
+    ctx += " Socials shown on Home Follow Us=" + JSON.stringify(socials) + " (empty means not shown).";
+    if (env.DB) {
+      try { const teams=(await env.DB.prepare("SELECT serial,name,code,country FROM tournament_teams ORDER BY serial LIMIT 200").all()).results||[]; ctx += " Registered teams total=" + teams.length + " list=" + JSON.stringify(teams).slice(0,3000) + "."; } catch(e){}
+      try { const ann=(await env.DB.prepare("SELECT title,body FROM announcements WHERE is_active=1 ORDER BY sort_order ASC, created_at DESC LIMIT 20").all()).results||[]; ctx += " Announcements=" + JSON.stringify(ann).slice(0,2000) + "."; } catch(e){}
+    }
+  } catch(e) {}
+  return ctx;
+}
 async function aiReply(env, userText, settings = {}) {
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
-  const local = smartLocalReply(text, settings); if(local) return local;
-  const sys="You are support auto-reply for 410 JUTTDONTCARE Ludo Star club website. Reply same language/script as visitor, max 2 short lines, only website facts: "+WEBSITE_FACTS+" Never internal/backend/password. Never claim approved/resolved.";
-  if(env.AI){try{const r=await env.AI.run("@cf/zai-org/glm-4.7-flash",{messages:[{role:"system",content:sys},{role:"user",content:text}],max_tokens:1200});const reply=String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();if(reply)return reply.split(/\n+/).slice(0,2).join("\n").slice(0,500);}catch(e){}}
-  if (!env.OPENAI_API_KEY || !String(env.OPENAI_API_KEY).trim()) return local || AI_FALLBACK;
-  const model = env.OPENAI_MODEL || "gpt-4o-mini";
-  const clubCode = settings["site.club_code"] || "";
-  try {
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${String(env.OPENAI_API_KEY).trim()}`
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 120,
-        temperature: 0.3,
-        messages: [
-          {
-            role: "system",
-            content: "You are the auto-reply assistant for a Ludo Star club website support ticket. Reply in exactly the same language and script the visitor used: Roman Urdu question gets Roman Urdu reply, English gets English, Urdu script gets Urdu script, and so on for every language. Maximum 2 short lines. Only answer about this website using these facts:\n" + WEBSITE_FACTS + (clubCode ? `
-The current club code shown on the Home page is ${clubCode}.` : "") + "\nNever discuss personal matters, internal/backend/code/hosting/storage details, passwords, tokens, keys or admin private data. If asked, politely refuse and say the admin will reply. You are an auto reply, not the admin; never claim a video or ticket has been approved or resolved."
-          },
-          { role: "user", content: text }
-        ]
-      }),
-      signal: AbortSignal.timeout(8e3)
-    });
-    if (!res.ok) return local || AI_FALLBACK;
-    const data = await res.json();
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    if (!reply) return local || AI_FALLBACK;
-    return reply.split(/\n+/).slice(0, 2).join("\n").slice(0, 500);
-  } catch {
-    return local || AI_FALLBACK;
+  const local = smartLocalReply(text, settings);
+  const ctx = await supportContext(env, settings);
+  const sys = "You are Support for 410 JUTTDONTCARE Ludo Star club website. Solve the visitor issue clearly step by step. Reply in exactly same language and script as visitor (Roman Urdu->Roman Urdu, English->English, Urdu script->Urdu script). Maximum 4 short lines, each line one clear step or answer. Use full website information and CURRENT SITE DATA below; if name/prize/schedule/rules/ranking not set yet, say clearly it is not announced yet and where it will appear, never invent. Never internal/backend/code/hosting/password/token/personal/admin private data. Never claim approved/resolved/done by admin. If issue needs admin action, give exact Support ticket steps and say admin will check. Facts:\n" + WEBSITE_FACTS + ctx;
+  // 1) OpenAI first (Umair: web Support OpenAI par)
+  if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
+    try {
+      const res = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${String(env.OPENAI_API_KEY).trim()}` },
+        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 300, temperature: 0.3, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
+        signal: AbortSignal.timeout(12e3)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const reply = data?.choices?.[0]?.message?.content?.trim();
+        if (reply) return reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900);
+      }
+    } catch(e) {}
   }
+  // 2) Cloudflare fallback
+  if (env.AI) {
+    try {
+      const r = await env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys},{role:"user",content:text}], max_tokens:1200 });
+      const reply = String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();
+      if (reply) return reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900);
+    } catch(e) {}
+  }
+  // 3) Local specific
+  return local || AI_FALLBACK;
 }
 
 // worker/src/b2.js
@@ -808,7 +822,7 @@ async function publicBootstrap(env, request) {
     support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
     tournament: menu.tournament ? { ...s["tournament.data"] || {}, teams_list: await listTeams(env) } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
-    app_version: "2026-12-27-layout-v59",
+    app_version: "2026-12-28-layout-v60",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
