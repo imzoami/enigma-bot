@@ -173,7 +173,7 @@ var WEBSITE_FACTS = [
   "Tournament tabs: Registration, Registered Teams, Schedule, Ranking, Rules, Prize (Prize only on Prize tab). Registration exact steps: Tournament > Registration (no login needed), choose 4 Players (4P) or 2 Players (2P) if open. 4P: Club Name, Club Code, Country (optional), Club Level, Player 1-4 each ID Name and Player ID. 2P: Team Name, VIP Group Name (optional), Country, Player 1-2 each ID Name and Player ID. Then tap Register. Guests can register without login. A logged-in account can register one team and edit it once. Duplicate Player ID is blocked across 2P and 4P; same player name is allowed. Duplicate club code is blocked for 4P. Registered Teams and Prize need sign-in; everything else (Home, Videos, Support, Registration, Schedule, Ranking, Rules) is open without login. Registered Teams shows total and serial list after sign-in. Ranking is Win/Loss + team name + number, Win above Loss.",
   "Prize: use only CURRENT SITE DATA prize. If prize is not set yet, say prize is not announced yet and it will appear in Tournament > Prize tab. Never guess prize, gems, money or date.",
   "Video exact steps: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. It stays private for admin review. Approved is Hidden by default; public only after admin Show.",
-  "Verification is only on Videos upload, never on Support or Admin login. Hidden approved video is not public unless admin selects it as Spotlight.",
+  "Verification is only on Videos upload, never on Support or account sign-in. Hidden approved video is not public unless admin selects it as Spotlight.",
   "Support ticket: Support page, save ticket code, check status/replies and follow up with code. Support Us live chat: floating button, no ticket code, chat stays after refresh.",
   "Social links are on the Home page under Follow Us.",
   "If you do not know the answer from these facts, say the admin will reply on the ticket. Never invent facts, dates, codes or links."
@@ -421,46 +421,6 @@ async function b2PutStream(cfg, key, body, contentType, contentLength) {
 
 // worker/src/auth.js
 var enc3 = new TextEncoder();
-async function verifyPassword(env, password) {
-  const stored = env.ADMIN_PASSWORD_HASH || "";
-  const parts = stored.split("$");
-  if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
-  const iterations = Number(parts[1]);
-  if (!iterations || iterations > 1e5) return false;
-  const salt = b64urlDecode(parts[2]);
-  const peppered = await hmacHex(env.ADMIN_PEPPER || "", password);
-  const key = await crypto.subtle.importKey("raw", enc3.encode(peppered), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
-    key,
-    256
-  );
-  return timingSafeEqual(b64url(bits), parts[3]);
-}
-async function makeSession(env, sessionVersion) {
-  const payload = b64url(enc3.encode(JSON.stringify({
-    sub: "admin",
-    iat: nowSec(),
-    exp: nowSec() + 7 * 86400,
-    ver: sessionVersion
-  })));
-  const sig = await hmacHex(env.SESSION_SECRET, payload);
-  return `${payload}.${sig}`;
-}
-async function readSession(env, token, currentVersion) {
-  if (!token || !token.includes(".")) return null;
-  const [payload, sig] = token.split(".");
-  const expected = await hmacHex(env.SESSION_SECRET, payload);
-  if (!timingSafeEqual(sig, expected)) return null;
-  let data;
-  try {
-    data = JSON.parse(new TextDecoder().decode(b64urlDecode(payload)));
-  } catch {
-    return null;
-  }
-  if (data.sub !== "admin" || data.exp < nowSec() || data.ver !== currentVersion) return null;
-  return data;
-}
 function parseCookies(request) {
   const out = {};
   for (const part of (request.headers.get("cookie") || "").split(";")) {
@@ -469,8 +429,8 @@ function parseCookies(request) {
   }
   return out;
 }
-var sessionCookie = (token) => `jdc_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
-var csrfCookie = (token) => `jdc_csrf=${token}; Secure; SameSite=Lax; Path=/; Max-Age=${7 * 86400}`;
+// v80: no separate admin-password session. Admin access is tied to the
+// signed-in user account (owner super admin + owner-approved admins).
 var clearCookies = [
   "jdc_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
   "jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0"
@@ -730,11 +690,23 @@ var SQL_KEY = (x) => `replace(lower(${x}), ' ', '')`;
 var TEAM_CONFLICT = `EXISTS (SELECT 1 FROM tournament_teams t WHERE t.id <> ?6 AND ((?1 <> '' AND ${SQL_KEY("t.club_code")} = ?1) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.players_json) THEN t.players_json ELSE '[]' END) p WHERE ${SQL_KEY("json_extract(p.value, '$.code')")} <> '' AND ${SQL_KEY("json_extract(p.value, '$.code')")} IN (?2, ?3, ?4, ?5))))`;
 var teamKeys = (team, id) => [idKey(team.code), ...[...team.players.map((p) => idKey(p.code)), "", "", "", ""].slice(0, 4), id];
 var alreadyRegistered = () => err(409, "already_registered", "Already registered: this club code or Player ID belongs to another team.");
+// v80 account-approval admin system: the owner account is always super
+// admin; any other account is admin only after owner approval (is_admin).
+var OWNER_EMAIL = "imzoami@gmail.com";
+var isSuperAdmin = (user) => !!user && String(user.email || "").trim().toLowerCase() === OWNER_EMAIL;
+var isAdminUser = (user) => isSuperAdmin(user) || Number(user && user.is_admin) === 1;
+function publicUser(user) {
+  if (!user) return null;
+  const superAdmin = isSuperAdmin(user);
+  const admin = superAdmin || Number(user.is_admin) === 1;
+  return { username: user.username, email: user.email || null, photo: user.photo_data || user.photo || null,
+    is_admin: admin, is_super_admin: superAdmin, role: superAdmin ? "owner" : admin ? "admin" : "user" };
+}
 async function currentUser(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return null;
-  const user = await env.DB.prepare("SELECT id, username, session_version FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, is_admin, session_version FROM users WHERE id = ?1").bind(data.uid).first();
   return user && user.session_version === data.ver ? user : null;
 }
 var loginNeeded = () => err(401, "not_logged_in", "Please log in first.");
@@ -746,12 +718,9 @@ async function myTeam(env, request) {
   return json({ team: row ? { ...teamView(row), can_edit: row.edit_count < 1 } : null }, 200, NO_STORE);
 }
 async function canViewGated(env, request, settings) {
-  // Registered Teams + Prize are login-only. A signed-in user or the admin
-  // session can view them; guests cannot. Everything else stays public.
-  if (await currentUser(env, request)) return true;
-  const st = settings || await loadSettings(env);
-  const session = await readSession(env, parseCookies(request).jdc_session, Number(st["admin.session_version"]) || 1);
-  return !!session;
+  // Registered Teams + Prize are login-only. Any signed-in account
+  // (user, approved admin or owner) can view them; guests cannot.
+  return !!(await currentUser(env, request));
 }
 async function gatedTeams(env, request) {
   const st = await loadSettings(env);
@@ -892,7 +861,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v79",
+    app_version: "2026-12-28-layout-v80",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1360,64 +1329,11 @@ async function aiManagerGet(env){await ensureAiQueue(env);const {results}=await 
 async function aiManagerPost(env,request){const b=await bodyJson(request);const instruction=String(b.instruction||"").trim().slice(0,2000);if(!instruction)return err(400,"empty","Write an instruction first.");let r;try{r=await aiManagerCall(env,instruction);if(/spotlight/i.test(instruction)&&r.action.type!=="spotlight_video"){const vids=(await env.DB.prepare("SELECT id,title FROM videos WHERE status='approved' ORDER BY created_at DESC").all()).results||[];const low=instruction.toLowerCase();const v=vids.find(x=>low.includes(String(x.title||"").toLowerCase()))||(vids.length===1?vids[0]:null);if(v)r.action={type:"spotlight_video",data:{video_id:v.id,name:v.title,description:""}};}}catch(e){return err(503,"ai_unavailable",e.message);}await ensureAiQueue(env);const id=crypto.randomUUID(),now=Math.floor(Date.now()/1000);await env.DB.prepare("INSERT INTO ai_manager_queue (id,source,instruction,provider,summary,action_json,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?7)").bind(id,String(b.source||"Admin").slice(0,30),instruction,r.provider,r.summary,JSON.stringify(r.action),now).run();await activity(env,"ai_manager_preview","ai",id,null,null,r.provider);return json({ok:true,id,provider:r.provider,summary:r.summary,action:r.action},200,NO_STORE);}
 async function aiManagerDecide(env,id,approve){await ensureAiQueue(env);const row=await env.DB.prepare("SELECT * FROM ai_manager_queue WHERE id=?1").bind(id).first();if(!row)return err(404,"not_found","Instruction not found.");if(row.status!=="pending")return err(409,"done","This instruction is already decided.");const action=JSON.parse(row.action_json||"{}");if(approve){if(action.type==="tournament_update"){const st=await loadSettings(env);const cur=st["tournament.data"]||{};const d=action.data||{};const next={...cur};for(const k of ["name","prize","rules","schedule","ranking"])if(d[k]!==undefined)next[k]=d[k];await setSetting(env,"tournament.data",next,true);}else if(action.type==="spotlight_video"){const d=action.data||{};const v=await env.DB.prepare("SELECT id,title FROM videos WHERE id=?1 AND status='approved'").bind(String(d.video_id||"")).first();if(!v)return err(400,"invalid_spotlight_video","Spotlight video must be an approved video.");await setSetting(env,"spotlight.video_id",v.id,true);await setSetting(env,"spotlight.name",String(d.name||v.title||"").slice(0,120),true);await setSetting(env,"spotlight.description",String(d.description||"").slice(0,500),true);await setSetting(env,"spotlight.image_url","",true);}else if(action.type==="announcement"){const d=action.data||{};const now=Math.floor(Date.now()/1000);await env.DB.prepare("INSERT INTO announcements (id,title,body,is_active,sort_order,created_at,updated_at) VALUES (?1,?2,?3,1,0,?4,?4)").bind(crypto.randomUUID(),String(d.title||"Announcement").slice(0,120),String(d.body||"").slice(0,1000),now).run();}}await env.DB.prepare("UPDATE ai_manager_queue SET status=?2,updated_at=?3 WHERE id=?1").bind(id,approve?"approved":"rejected",Math.floor(Date.now()/1000)).run();await activity(env,approve?"ai_manager_approved":"ai_manager_rejected","ai",id);return json({ok:true},200,NO_STORE);}
 
-async function adminLogin(env, request) {
-  const body = await bodyJson(request);
-  const windowKey = `${utcDay()}:${Math.floor(nowSec() / 900)}`;
-  const scope = await ipScope(env, request);
-  const failures = await counterValue(env, windowKey, "login_failures", scope);
-  const globalFailures = await counterValue(env, windowKey, "login_failures", "global");
-  if (failures >= 5 || globalFailures >= 500) {
-    return err(429, "rate_limited", "Too many failed attempts. Please try again later.");
-  }
-  const preSettings = await loadSettings(env);
-  const ok = typeof body.password === "string" && await verifyAdminPassword(env, preSettings, body.password);
-  if (!ok) {
-    await reserveCounter(env, windowKey, "login_failures", scope, 1e6);
-    await reserveCounter(env, windowKey, "login_failures", "global", 1e6);
-    if (failures === 0) await activity(env, "login_failed");
-    return err(401, "invalid_password", "Incorrect password.");
-  }
-  const s = await loadSettings(env);
-  const version = Number(s["admin.session_version"]) || 1;
-  const token = await makeSession(env, version);
-  const csrf = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  await activity(env, "login_success");
-  const res = json({ ok: true }, 200, NO_STORE);
-  res.headers.append("set-cookie", sessionCookie(token));
-  res.headers.append("set-cookie", csrfCookie(csrf));
-  return res;
-}
-
-async function verifyAdminPassword(env, settings, password) {
-  const dh = settings && settings["admin.password_hash"];
-  if (dh) return await verifyUserPassword(password, dh);
-  if (env.ADMIN_PASSWORD) {
-    const a = await hmacHex(env.ADMIN_PEPPER || "jdc-admin", password);
-    const b = await hmacHex(env.ADMIN_PEPPER || "jdc-admin", env.ADMIN_PASSWORD);
-    return timingSafeEqual(a, b);
-  }
-  return await verifyPassword(env, password);
-}
-async function adminChangePassword(env, request, settings) {
-  const body = await bodyJson(request);
-  const current = typeof body.current_password === "string" ? body.current_password : "";
-  const nw = typeof body.new_password === "string" ? body.new_password : "";
-  const cf = typeof body.confirm_password === "string" ? body.confirm_password : "";
-  if (nw.length < 10) return err(400, "weak_password", "New password must be at least 10 characters.");
-  if (nw !== cf) return err(400, "password_mismatch", "New password and confirm password do not match.");
-  if (!await verifyAdminPassword(env, settings, current)) return err(401, "invalid_current", "Current password is incorrect.");
-  await setSetting(env, "admin.password_hash", await hashUserPassword(nw), false);
-  await setSetting(env, "admin.session_version", (Number(settings["admin.session_version"]) || 1) + 1, false);
-  await activity(env, "admin_password_changed");
-  const res = json({ ok: true, message: "Password changed. Please log in again." }, 200, NO_STORE);
-  for (const c of clearCookies) res.headers.append("set-cookie", c);
-  return res;
-}
 async function requireAdmin(env, request, mutation) {
   const s = await loadSettings(env);
-  const cookies = parseCookies(request);
-  const session = await readSession(env, cookies.jdc_session, Number(s["admin.session_version"]) || 1);
-  if (!session) return { error: err(401, "unauthorized", "Please log in.") };
+  const user = await currentUser(env, request);
+  if (!user) return { error: err(401, "unauthorized", "Please sign in with an approved admin account.") };
+  if (!isAdminUser(user)) return { error: err(403, "admin_only", "Admin access only. The owner must approve your account first.") };
   if (mutation) {
     const origin = request.headers.get("origin");
     if (origin) {
@@ -1428,12 +1344,40 @@ async function requireAdmin(env, request, mutation) {
       }
       if (originHost !== new URL(request.url).host) return { error: err(403, "bad_origin", "Request rejected.") };
     }
-    const csrfHeader = request.headers.get("x-csrf-token") || "";
-    if (!cookies.jdc_csrf || !timingSafeEqual(csrfHeader, cookies.jdc_csrf)) {
-      return { error: err(403, "csrf_failed", "Request rejected. Please refresh and try again.") };
-    }
   }
-  return { settings: s };
+  return { settings: s, user };
+}
+function requireSuperAdmin(auth) {
+  return isSuperAdmin(auth && auth.user) ? null
+    : err(403, "owner_only", "Only the owner account can approve or remove admins.");
+}
+async function adminUsersList(env) {
+  await ensureUsersTable(env);
+  const { results } = await env.DB.prepare(
+    "SELECT id, username, email, is_admin, created_at, admin_approved_at FROM users ORDER BY created_at ASC LIMIT 500"
+  ).all();
+  return json({ users: results.map((u) => ({ id: u.id, username: u.username, email: u.email || null,
+    is_admin: isAdminUser(u), is_super_admin: isSuperAdmin(u),
+    role: isSuperAdmin(u) ? "owner" : Number(u.is_admin) === 1 ? "admin" : "user",
+    created_at: u.created_at, admin_approved_at: u.admin_approved_at || null })) }, 200, NO_STORE);
+}
+async function adminUserApprove(env, auth, id, approve) {
+  const denied = requireSuperAdmin(auth);
+  if (denied) return denied;
+  await ensureUsersTable(env);
+  const target = await env.DB.prepare("SELECT id, username, email, is_admin FROM users WHERE id = ?1").bind(id).first();
+  if (!target) return err(404, "not_found", "Account not found.");
+  if (isSuperAdmin(target)) {
+    if (!approve) return err(403, "owner_protected", "The owner account is always super admin and cannot be removed.");
+    return json({ ok: true, user: { id: target.id, username: target.username, email: target.email || null, is_admin: true, is_super_admin: true, role: "owner" } }, 200, NO_STORE);
+  }
+  const now = nowSec();
+  await env.DB.prepare("UPDATE users SET is_admin = ?2, admin_approved_by = ?3, admin_approved_at = ?4, updated_at = ?5 WHERE id = ?1")
+    .bind(target.id, approve ? 1 : 0, approve ? auth.user.id : null, approve ? now : null, now).run();
+  await activity(env, approve ? "admin_approved" : "admin_revoked", "user", target.id, null, approve ? "admin" : "user",
+    `username=${target.username} email=${target.email || ""} by=${auth.user.email || auth.user.username}`);
+  return json({ ok: true, user: { id: target.id, username: target.username, email: target.email || null,
+    is_admin: !!approve, is_super_admin: false, role: approve ? "admin" : "user" } }, 200, NO_STORE);
 }
 
 async function ensureVideoVisibility(env) {
@@ -1598,6 +1542,9 @@ async function ensureUsersTable(env) {
   await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL").run();
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN facebook_id TEXT").run(); } catch {}
   await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS users_facebook_id ON users (facebook_id) WHERE facebook_id IS NOT NULL").run();
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_by TEXT").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_at INTEGER").run(); } catch {}
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS password_reset_codes (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
     expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -1647,7 +1594,7 @@ async function userLogin(env, request) {
     return err(401, "invalid_login", "Username or password is incorrect.");
   }
   const token = await makeUserSession(env, user);
-  return json({ username: user.username, email: user.email || null, photo: user.photo_data || null }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
+  return json({ ...publicUser(user) }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
 
 function b64urlBytes(x){x=x.replace(/-/g,"+").replace(/_/g,"/");while(x.length%4)x+="=";return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
@@ -1685,7 +1632,7 @@ async function userGoogleLogin(env,request){
    await env.DB.prepare("INSERT INTO users (id,username,email,google_sub,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?6)").bind(user.id,username,email,claims.sub,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const token=await makeUserSession(env,user);
- return json({username:user.username,email:user.email||email,photo:user.photo_data||null,is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
+ return json({...publicUser({...user,email:user.email||email}),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
 }
 
 async function userFacebookLogin(env,request){
@@ -1715,15 +1662,15 @@ async function userFacebookLogin(env,request){
    await env.DB.prepare("INSERT INTO users (id,username,email,facebook_id,photo_data,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)").bind(user.id,username,email,String(me.id),picture,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const session=await makeUserSession(env,user);
- return json({username:user.username,email:user.email||email,photo:user.photo_data||picture||null,is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(session)});
+ return json({...publicUser({...user,email:user.email||email,photo_data:user.photo_data||picture||null}),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(session)});
 }
 async function userMe(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return json({ user: null }, 200, NO_STORE);
-  const user = await env.DB.prepare("SELECT id, username, email, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, is_admin, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
   if (!user || user.session_version !== data.ver) return json({ user: null }, 200, NO_STORE);
-  return json({ user: { username: user.username, email: user.email || null, photo: user.photo_data || null } }, 200, NO_STORE);
+  return json({ user: publicUser(user) }, 200, NO_STORE);
 }
 async function userResetPassword(env, request) {
   await ensureUsersTable(env);
@@ -1854,7 +1801,7 @@ async function userVerifyRegistration(env, request) {
   }
   await env.DB.prepare("DELETE FROM pending_registrations WHERE id = ?1").bind(row.id).run();
   const token = await makeUserSession(env, user);
-  return json({ username: user.username, email: row.email || null, photo: null }, 201, { ...NO_STORE, "set-cookie": userCookie(token) });
+  return json({ ...publicUser({ username: user.username, email: row.email || null, photo_data: null, is_admin: 0 }) }, 201, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
 async function adminTickets(env, url) {
   try {
@@ -2492,17 +2439,27 @@ var index_default = {
       m = /^\/media\/([\w-]+)$/.exec(path);
       if (m && (method === "GET" || method === "HEAD")) return await mediaRoute(env, request, m[1]);
       if (path.startsWith("/api/admin/")) {
-        if (path === "/api/admin/login" && method === "POST") return await adminLogin(env, request);
+        // v80: the old admin-password login is removed. Admin panel access
+        // comes only from a signed-in owner / owner-approved admin account.
+        if (path === "/api/admin/login" || path === "/api/admin/change-password") return err(404, "not_found", "Not found.");
         const mutation = method !== "GET" && method !== "HEAD";
         const auth = await requireAdmin(env, request, mutation);
         if (auth.error) return auth.error;
         const s = auth.settings;
         if (path === "/api/admin/logout" && method === "POST") {
           const res = json({ ok: true }, 200, NO_STORE);
+          res.headers.append("set-cookie", clearUserCookie);
           for (const c of clearCookies) res.headers.append("set-cookie", c);
           return res;
         }
-        if (path === "/api/admin/me" && method === "GET") return json({ ok: true }, 200, NO_STORE);
+        if (path === "/api/admin/me" && method === "GET") return json({ ok: true, user: publicUser(auth.user) }, 200, NO_STORE);
+        if (path === "/api/admin/users" && method === "GET") {
+          const denied = requireSuperAdmin(auth);
+          if (denied) return denied;
+          return await adminUsersList(env);
+        }
+        m = /^\/api\/admin\/users\/([\w-]+)\/(approve|revoke)$/.exec(path);
+        if (m && method === "POST") return await adminUserApprove(env, auth, m[1], m[2] === "approve");
         if (path === "/api/admin/videos" && method === "GET") return await adminVideos(env, url);
         m = /^\/api\/admin\/videos\/([\w-]+)\/visibility$/.exec(path);
         if (m && method === "POST") return await adminVideoVisibility(env, request, m[1]);
@@ -2524,7 +2481,6 @@ var index_default = {
         if (m && method === "PATCH") return await adminTicketPatch(env, request, m[1]);
         if (m && method === "DELETE") return await adminTicketDelete(env, m[1]);
         if (path === "/api/admin/menu" && method === "PUT") return await adminMenu(env, request, s);
-        if (path === "/api/admin/change-password" && method === "POST") return await adminChangePassword(env, request, s);
         if (path === "/api/admin/settings" && method === "GET") return await adminSettingsGet(env, s);
         if (path === "/api/admin/settings" && method === "PUT") return await adminSettingsPut(env, request, s);
         if (path === "/api/admin/announcements" && (method === "GET" || method === "POST")) return await adminAnnouncements(env, request, null);
