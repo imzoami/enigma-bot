@@ -164,8 +164,8 @@ var AI_REFUSAL = "I can only help with the 410 JUTTDONTCARE club and this websit
 var WEBSITE_FACTS = [
   "Q: What is this website / club? A: Official website of 410 JUTT DON'T CARE (410 JUTTDONTCARE), Official Ludo Star Club, at https://www.410jdc.com. Club ID/code is 1644607.",
   "Q: How do I join the club? A: First visit shows a welcome popup with 410 LUDO STAR CLUB, ID 1644607 and a JOIN CLUB button that opens Ludo Star. Or use club ID 1644607 in Ludo Star to find/join the club. Close the popup with the small X in the top corner; it shows once per browser.",
-  "Q: What is 410 NON UNDO VIP / JOIN VIP? A: The welcome popup also shows 410 NON UNDO VIP, Exclusive VIP Community. Its JOIN VIP button is hidden until the admin adds the VIP link, so if no button is visible the link is not added yet.",
-  "Q: What menus/pages are on the website? A: Home, Videos, Support, Tournament, Info. Info has guides only: Club Guide, Tournament Guide, Registration Guide, Sign In Guide, Videos Guide, Support Guide, Profile Guide and Theme Guide. Admin can switch a menu off; a closed menu means that section is temporarily unavailable.",
+  "Q: What is 410 NON UNDO VIP / JOIN VIP? A: The welcome popup also shows 410 NON UNDO VIP, Exclusive VIP Community. Its JOIN VIP button is hidden until the owner adds the VIP link, so if no button is visible the link is not added yet.",
+  "Q: What menus/pages are on the website? A: Home, Videos, Support, Tournament, Info. Info has guides only: Club Guide, Tournament Guide, Registration Guide, Sign In Guide, Videos Guide, Support Guide, Profile Guide and Theme Guide. Only the owner can switch a menu off; a closed menu means that section is temporarily unavailable.",
   "Q: What is the tournament name / details / is it for Club or VIP / 2P or 4P? A: Always answer from CURRENT SITE DATA fetched fresh from admin settings: tournament name, tournament details, tournament for (Club, VIP, or Club and VIP), and Registration open/closed 4P and 2P. If name/details are not set yet, say admin has not added them yet. Never invent.",
   "Q: What is on Home? A: Announcements, Spotlight and Follow Us social links. New club updates appear in Announcements/Spotlight when admin posts them.",
   "Q: How do I change dark/white theme? A: Tap the sun/moon switch at the top. Dark is default, light/white is the other option, and the choice is saved on that browser.",
@@ -659,6 +659,53 @@ var menuOf = (s) => ({
   tournament: s["menu.tournament"] !== false,
   info: s["menu.info"] !== false
 });
+// v83 owner-only controls: Menu On/Off + first-open Welcome Card code.
+// Card HTML/CSS live in site_settings (DB), so the owner edits them in
+// Admin and visitors get the new card immediately — no redeploy needed.
+// Empty html/css = built-in default card in index.html.
+var welcomeOf = (s) => ({
+  enabled: s["welcome.enabled"] !== false,
+  html: typeof s["welcome.html"] === "string" ? s["welcome.html"] : "",
+  css: typeof s["welcome.css"] === "string" ? s["welcome.css"] : "",
+  revision: Number(s["welcome.revision"]) || 0
+});
+function validateWelcomeCode(html, css) {
+  if (typeof html !== "string" || typeof css !== "string") return "Welcome card code must be text.";
+  if (html.length > 30000 || css.length > 30000) return "Welcome card code is too long (max 30000 characters each).";
+  // Owner-only editor, but pasted code must never run script on visitors.
+  if (/<\s*(script|iframe|object|embed|base|meta|link|form)\b/i.test(html)) return "Script/iframe/form tags are not allowed in the welcome card. HTML and CSS only.";
+  if (/\son\w+\s*=/i.test(html) || /javascript\s*:/i.test(html)) return "Event handlers and javascript: links are not allowed in the welcome card.";
+  if (/<\/style|expression\s*\(|javascript\s*:|@import/i.test(css)) return "That CSS is not allowed in the welcome card.";
+  return null;
+}
+async function publicWelcome(env) {
+  const s = await loadSettings(env);
+  return json({ welcome: welcomeOf(s) }, 200, NO_STORE);
+}
+async function adminWelcomeGet(env, settings, auth) {
+  const denied = requireSuperAdmin(auth);
+  if (denied) return denied;
+  return json({ welcome: welcomeOf(settings) }, 200, NO_STORE);
+}
+async function adminWelcomePut(env, request, settings, auth) {
+  const denied = requireSuperAdmin(auth);
+  if (denied) return denied;
+  const body = await bodyJson(request);
+  const reset = body.reset === true;
+  const html = reset ? "" : String(body.html ?? "");
+  const css = reset ? "" : String(body.css ?? "");
+  const bad = validateWelcomeCode(html, css);
+  if (bad) return err(400, "invalid_welcome_code", bad);
+  const enabled = body.enabled !== false;
+  const revision = (Number(settings["welcome.revision"]) || 0) + 1;
+  await setSetting(env, "welcome.enabled", enabled, true);
+  await setSetting(env, "welcome.html", html, true);
+  await setSetting(env, "welcome.css", css, true);
+  await setSetting(env, "welcome.revision", revision, true);
+  await bumpSettingsVersion(env, settings);
+  await activity(env, "welcome_card_updated", "welcome", null, null, null, { revision, enabled, custom: !!(html || css), reset });
+  return json({ welcome: { enabled, html, css, revision } }, 200, NO_STORE);
+}
 function capsOf(s) {
   const caps = {};
   for (const [k, d] of Object.entries(CAP_DEFS)) {
@@ -1010,7 +1057,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v82",
+    app_version: "2026-12-28-layout-v83",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1499,7 +1546,7 @@ async function requireAdmin(env, request, mutation) {
 }
 function requireSuperAdmin(auth) {
   return isSuperAdmin(auth && auth.user) ? null
-    : err(403, "owner_only", "Only the owner account can approve or remove admins.");
+    : err(403, "owner_only", "Only the owner account can do this.");
 }
 async function adminUsersList(env) {
   await ensureUsersTable(env);
@@ -2056,7 +2103,9 @@ async function adminTicketReply(env, request, ticketId, replyId) {
   await activity(env, "ticket_reply_edited", "ticket", ticketId);
   return json({ reply_id: replyId }, 200, NO_STORE);
 }
-async function adminMenu(env, request, settings) {
+async function adminMenu(env, request, settings, auth) {
+  const denied = requireSuperAdmin(auth);
+  if (denied) return denied;
   const body = await bodyJson(request);
   const before = menuOf(settings);
   const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament, info: body.info !== false };
@@ -2551,6 +2600,7 @@ var index_default = {
     try {
       if (path === "/api/public/bootstrap" && method === "GET") return await publicBootstrap(env, request);
       if (path === "/api/public/menu" && method === "GET") return await publicMenu(env);
+      if (path === "/api/public/welcome" && method === "GET") return await publicWelcome(env);
       if (path === "/api/public/videos" && method === "GET") return await publicVideos(env, url);
       let m = /^\/api\/public\/videos\/([\w-]+)$/.exec(path);
       if (m && method === "GET") return await publicVideo(env, m[1]);
@@ -2631,7 +2681,9 @@ var index_default = {
         m = /^\/api\/admin\/tickets\/([\w-]+)$/.exec(path);
         if (m && method === "PATCH") return await adminTicketPatch(env, request, m[1]);
         if (m && method === "DELETE") return await adminTicketDelete(env, m[1]);
-        if (path === "/api/admin/menu" && method === "PUT") return await adminMenu(env, request, s);
+        if (path === "/api/admin/menu" && method === "PUT") return await adminMenu(env, request, s, auth);
+        if (path === "/api/admin/welcome" && method === "GET") return await adminWelcomeGet(env, s, auth);
+        if (path === "/api/admin/welcome" && method === "PUT") return await adminWelcomePut(env, request, s, auth);
         if (path === "/api/admin/settings" && method === "GET") return await adminSettingsGet(env, s);
         if (path === "/api/admin/settings" && method === "PUT") return await adminSettingsPut(env, request, s);
         if (path === "/api/admin/announcements" && (method === "GET" || method === "POST")) return await adminAnnouncements(env, request, null);
