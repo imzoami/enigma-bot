@@ -438,7 +438,7 @@ async function supportContext(env, settings = {}) {
     ctx += " Socials shown on Home Follow Us=" + JSON.stringify(socials) + " (empty means not shown).";
     if (env.DB) {
       // Registered Teams are login-only: never put the teams list in Support context.
-      try { const ann=(await env.DB.prepare("SELECT title,body FROM announcements WHERE is_active=1 ORDER BY sort_order ASC, created_at DESC LIMIT 20").all()).results||[]; ctx += " Announcements=" + JSON.stringify(ann).slice(0,2000) + "."; } catch(e){}
+      try { const ann=(await env.DB.prepare("SELECT title,body FROM announcements WHERE is_active=1 ORDER BY sort_order ASC, created_at DESC LIMIT 5").all()).results||[]; ctx += " Announcements=" + JSON.stringify(ann).slice(0,800) + "."; } catch(e){}
     }
   } catch(e) {}
   return ctx;
@@ -466,23 +466,38 @@ function supportReplyOk(text, reply, settings = {}) {
   if (/(sign in|login|create account|google|facebook|forgot)/.test(t)) return /(Sign In|Create Account|Google|Forgot Password)/.test(r);
   return true;
 }
+function supportFactsFor(text) {
+  // v94 speed: send only the FAQs that match the question (was: all ~10.5KB
+  // every reply). Keyword overlap, top 6, always keep club/login basics.
+  const words = new Set(String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+  const allFacts = String(WEBSITE_FACTS).split("\n");
+  const scored = allFacts.map((f, i) => {
+    const low = f.toLowerCase(); let s = 0;
+    for (const w of words) if (low.includes(w)) s++;
+    return { f, i, s };
+  }).sort((a, b) => b.s - a.s || a.i - b.i);
+  const picked = scored.filter((x) => x.s > 0).slice(0, 6);
+  const base = allFacts.slice(0, 2);
+  const out = [...new Set([...base, ...picked.map((x) => x.f)])];
+  return out.join("\n");
+}
 async function aiReply(env, userText, settings = {}) {
   // Fresh fetch on every Support reply: admin edits to tournament name/details,
   // Club/VIP type and 2P/4P switches are picked up immediately, never cached.
-  if (env && env.DB) { try { settings = await loadSettings(env); } catch(e) {} }
+  if (env && env.DB && !settings["tournament.data"] && !settings["support.categories"]) { try { settings = await loadSettings(env); } catch(e) {} }
   const text = String(userText || "").slice(0, 2e3);
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + WEBSITE_FACTS + ctx;
+  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. If the question is not about this website or its club, reply only that Support helps with website information. For club or VIP joining questions, never invent a link. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + supportFactsFor(text) + ctx;
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${String(env.OPENAI_API_KEY).trim()}` },
-        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 220, temperature: 0.1, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
-        signal: AbortSignal.timeout(12e3)
+        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 160, temperature: 0.1, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
+        signal: AbortSignal.timeout(6e3)
       });
       if (res.ok) {
         const data = await res.json();
@@ -494,7 +509,7 @@ async function aiReply(env, userText, settings = {}) {
   // 2) Cloudflare fallback
   if (env.AI) {
     try {
-      const r = await env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys},{role:"user",content:text}], max_tokens:1200 });
+      const r = await Promise.race([env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys},{role:"user",content:text}], max_tokens:220 }), new Promise((_, rej) => setTimeout(() => rej(new Error("cf_timeout")), 5e3))]);
       const reply = String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();
       const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900):""; if (clean && supportReplyOk(text,clean,settings)) return clean;
     } catch(e) {}
@@ -1141,7 +1156,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-29-layout-v93",
+    app_version: "2026-12-29-layout-v94",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1551,7 +1566,7 @@ async function ticketStatus(env, request, url) {
   const caps = capsOf(s);
   const hourWindow = `${utcDay()}:${Math.floor(nowSec() / 3600)}`;
   const scope = await ipScope(env, request);
-  if (!await reserveCounter(env, hourWindow, url.searchParams.get("chat") ? "ticket_chat_checks" : "ticket_status_checks", scope, url.searchParams.get("chat") ? 240 : caps["caps.ticket_status_per_ip_hour"])) {
+  if (!await reserveCounter(env, hourWindow, url.searchParams.get("chat") ? "ticket_chat_checks" : "ticket_status_checks", scope, url.searchParams.get("chat") ? 600 : caps["caps.ticket_status_per_ip_hour"])) {
     return err(429, "rate_limited", "Too many checks. Please try again later.");
   }
   const code = normalizeTicketCode(url.searchParams.get("code") || "");
