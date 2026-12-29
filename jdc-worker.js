@@ -724,12 +724,24 @@ var clearCookies = [
   "jdc_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
   "jdc_csrf=; Secure; SameSite=Lax; Path=/; Max-Age=0"
 ];
+// v98: fail closed when SESSION_SECRET is missing/short. Never sign
+// sessions or email codes with an "undefined"/weak key. Public/guest
+// paths treat the visitor as signed out (readUserSession -> null);
+// auth endpoints return a generic 503 instead.
+var sessionSecretOk = (env) => typeof (env && env.SESSION_SECRET) === "string" && env.SESSION_SECRET.length >= 32;
+var authUnavailable = () => err(503, "auth_unavailable", "Sign-in is temporarily unavailable. Please try again later.");
+var PASSWORD_MAX = 128;
+var passwordTooLong = (pw) => typeof pw === "string" && pw.length > PASSWORD_MAX;
+var passwordTooLongErr = () => err(400, "password_too_long", "Password must be at most 128 characters.");
 async function hashUserPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey("raw", enc3.encode(password), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 4e4 }, key, 256);
   return `pbkdf2-sha256$40000$${b64url(salt)}$${b64url(bits)}`;
 }
+// v98: fixed dummy hash so unknown usernames run the same PBKDF2 work
+// as a wrong password (closes the login timing side-channel).
+var DUMMY_PASSWORD_HASH = "pbkdf2-sha256$40000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 async function verifyUserPassword(password, stored) {
   const parts = String(stored || "").split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
@@ -741,6 +753,7 @@ async function verifyUserPassword(password, stored) {
   return timingSafeEqual(b64url(bits), parts[3]);
 }
 async function makeUserSession(env, user) {
+  if (!sessionSecretOk(env)) throw new Error("auth_unavailable");
   const payload = b64url(enc3.encode(JSON.stringify({
     sub: "user",
     uid: user.id,
@@ -753,6 +766,7 @@ async function makeUserSession(env, user) {
   return `${payload}.${sig}`;
 }
 async function readUserSession(env, token) {
+  if (!sessionSecretOk(env)) return null;
   if (!token || !token.includes(".")) return null;
   const [payload, sig] = token.split(".");
   const expected = await hmacHex(env.SESSION_SECRET, "user:" + payload);
@@ -890,6 +904,35 @@ async function activity(env, action, targetType = null, targetId = null, before 
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
   ).bind(uuid(), action, targetType, targetId, before, after, detail ? JSON.stringify(detail) : null, nowSec()).run();
 }
+// v99: login logs, readable only by Owner/Super Admin via
+// /api/admin/activity. City/country come silently from Cloudflare's
+// request.cf; no exact location, no GPS and no raw IP is stored.
+// Logging must never break sign-in, so failures are swallowed.
+async function ensureLoginLogs(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS login_logs (id TEXT PRIMARY KEY, username TEXT, result TEXT, method TEXT, city TEXT, country TEXT, created_at INTEGER)").run();
+}
+async function recordLoginLog(env, request, username, result, method) {
+  try {
+    await ensureLoginLogs(env);
+    const cf = (request && request.cf) || {};
+    const now = nowSec();
+    await env.DB.prepare(
+      "INSERT INTO login_logs (id, username, result, method, city, country, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    ).bind(uuid(), cleanStr(username, 80) || "Unknown",
+      result === "success" ? "success" : "failed",
+      ["password", "google", "facebook"].includes(method) ? method : "password",
+      cleanStr(cf.city, 80) || "Unknown",
+      cleanStr(cf.country, 80) || "Unknown", now).run();
+    // Retention: drop logs older than 90 days and keep at most the
+    // newest 1000 rows, so failed/rate-limited attempts cannot grow
+    // the table without bound.
+    await env.DB.prepare("DELETE FROM login_logs WHERE created_at < ?1").bind(now - 90 * 86400).run();
+    await env.DB.prepare(
+      "DELETE FROM login_logs WHERE rowid NOT IN (SELECT rowid FROM login_logs ORDER BY created_at DESC, rowid DESC LIMIT 1000)"
+    ).run();
+  } catch {
+  }
+}
 async function bodyJson(request) {
   try {
     return await request.json();
@@ -927,10 +970,12 @@ async function verifyTurnstile(env, request, token, action) {
   if (codes.includes("invalid-input-response") || codes.includes("missing-input-response")) return { ok: false, reason: "Verification was not accepted. Please refresh the page, complete verification, and upload again." };
   return { ok: false, reason: `Verification failed (${codes || "unknown"}). Please refresh the page and try again.` };
 }
+var uploadSessionKey = (env) => sessionSecretOk(env) ? env.SESSION_SECRET : (typeof env.TICKET_PEPPER === "string" && env.TICKET_PEPPER.length >= 32 ? env.TICKET_PEPPER : null);
 async function makeUploadSession(env, request) {
   const exp = nowSec() + 2 * 3600;
   const payload = `${exp}.${await ipScope(env, request)}`;
-  const sig = await hmacHex(env.SESSION_SECRET || env.TICKET_PEPPER || "", "upload-session:" + payload);
+  const key = uploadSessionKey(env); if (!key) throw new Error("auth_unavailable");
+  const sig = await hmacHex(key, "upload-session:" + payload);
   return `${payload}.${sig}`;
 }
 async function validUploadSession(env, request, token) {
@@ -939,7 +984,8 @@ async function validUploadSession(env, request, token) {
   const [exp, scope, sig] = parts;
   if (Number(exp) < nowSec()) return false;
   if (scope !== await ipScope(env, request)) return false;
-  const expected = await hmacHex(env.SESSION_SECRET || env.TICKET_PEPPER || "", `upload-session:${exp}.${scope}`);
+  const key = uploadSessionKey(env); if (!key) return false;
+  const expected = await hmacHex(key, `upload-session:${exp}.${scope}`);
   return timingSafeEqual(sig, expected);
 }
 async function cleanupExpiredUploads(env, limit = 5) {
@@ -1093,6 +1139,18 @@ async function registerTeam(env, request) {
     const mine = await env.DB.prepare("SELECT serial FROM tournament_teams WHERE owner_user_id = ?1").bind(user.id).first();
     if (mine) return err(409, "already_registered", "You have already registered a team.");
   }
+  // v98: guest/logged-in team registration rate limit per IP
+  // (5/hour, 20/day), atomic counters. Released if the insert is
+  // rejected as a duplicate so honest retries are not punished.
+  const teamScope = await ipScope(env, request);
+  const teamHour = utcDay() + ":" + Math.floor(nowSec() / 3600);
+  if (!await reserveCounter(env, teamHour, "team_register", teamScope, 5)) {
+    return err(429, "rate_limited", "Too many team registrations. Please try again later.");
+  }
+  if (!await reserveCounter(env, utcDay(), "team_register_day", teamScope, 20)) {
+    await releaseCounter(env, teamHour, "team_register", teamScope);
+    return err(429, "rate_limited", "Too many team registrations today. Please try again tomorrow.");
+  }
   const id = uuid();
   const now = nowSec();
   const row = await env.DB.prepare(
@@ -1101,7 +1159,11 @@ async function registerTeam(env, request) {
      WHERE NOT ${TEAM_CONFLICT}
      RETURNING serial`
   ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user ? user.id : null, now, team.vip_group, team.player_count).first();
-  if (!row) return alreadyRegistered();
+  if (!row) {
+    await releaseCounter(env, teamHour, "team_register", teamScope);
+    await releaseCounter(env, utcDay(), "team_register_day", teamScope);
+    return alreadyRegistered();
+  }
   return json({ ok: true, serial: row.serial }, 201, NO_STORE);
 }
 async function editTeam(env, request, serial, admin = false) {
@@ -1204,7 +1266,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-29-layout-v96",
+    app_version: "2026-12-29-layout-v99",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1670,7 +1732,7 @@ async function ticketFollowUp(env, request) {
     "UPDATE support_tickets SET status = 'open', closed_at = NULL, seen_at = NULL, updated_at = ?2 WHERE id = ?1"
   ).bind(t.id, nowSec()).run();
   const ai = await addAiReply(env, t.id, message, s);
-  return json({ ok: true, status: "open", ai_reply: ai || supportFallback(question) }, 201, NO_STORE);
+  return json({ ok: true, status: "open", ai_reply: ai || supportFallback(message) }, 201, NO_STORE);
 }
 
 async function ensureAiQueue(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_manager_queue (id TEXT PRIMARY KEY, source TEXT, instruction TEXT, provider TEXT, summary TEXT, action_json TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)").run();}
@@ -1948,6 +2010,7 @@ async function ensureUsersTable(env) {
     created_at INTEGER NOT NULL)`).run();
 }
 async function userRegister(env, request) {
+  if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const username = cleanStr(body.username, 24);
@@ -1956,6 +2019,7 @@ async function userRegister(env, request) {
   const email = cleanStr(body.email, 120).toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err(400, "invalid_email", "Please enter a valid email address.");
   if (!USERNAME_RE.test(username)) return err(400, "invalid_username", "Username must be 3-24 characters: letters, numbers, dot, dash or underscore.");
+  if (passwordTooLong(password) || passwordTooLong(confirm)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
   const scope = await ipScope(env, request);
@@ -1974,19 +2038,39 @@ async function userRegister(env, request) {
   return json({ ok: true, needs_code: true, message: "We sent a 6-digit code to your email. Enter it to finish registration." }, 200, NO_STORE);
 }
 async function userLogin(env, request) {
+  if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const username = cleanStr(body.username, 24);
-  const password = String(body.password || "");
+  const password = typeof body.password === "string" ? body.password : "";
+  if (passwordTooLong(password)) {
+    await recordLoginLog(env, request, username, "failed", "password");
+    return passwordTooLongErr();
+  }
   const scope = await ipScope(env, request);
-  if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_login", scope, 20)) {
+  const hourWindow = utcDay() + ":" + Math.floor(nowSec() / 3600);
+  if (!await reserveCounter(env, hourWindow, "user_login", scope, 20)) {
+    await recordLoginLog(env, request, username, "failed", "password");
+    return err(429, "rate_limited", "Too many login attempts. Please try again later.");
+  }
+  // v98: per-account failed-login cap (10/hour, hashed username scope)
+  // on top of the per-IP cap, so rotating IPs cannot guess one account
+  // forever. Only failures count; a correct login is blocked only if
+  // 10 failures already happened this hour (documented tradeoff).
+  const accountScope = await sha256Hex("login:" + username.toLowerCase());
+  if (await counterValue(env, hourWindow, "user_login_failed", accountScope) >= 10) {
+    await recordLoginLog(env, request, username, "failed", "password");
     return err(429, "rate_limited", "Too many login attempts. Please try again later.");
   }
   const user = await env.DB.prepare("SELECT * FROM users WHERE lower(username) = lower(?1)").bind(username).first();
-  if (!user || !await verifyUserPassword(password, user.password_hash)) {
+  const passwordOk = await verifyUserPassword(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+  if (!user || !passwordOk) {
+    await reserveCounter(env, hourWindow, "user_login_failed", accountScope, 10);
+    await recordLoginLog(env, request, user ? user.username : username, "failed", "password");
     return err(401, "invalid_login", "Username or password is incorrect.");
   }
   const token = await makeUserSession(env, user);
+  await recordLoginLog(env, request, user.username, "success", "password");
   return json({ ...publicUser(user) }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
 
@@ -2006,16 +2090,17 @@ async function verifyGoogleIdToken(env,token){
  return ok?payload:null;
 }
 async function userGoogleLogin(env,request){
+ if(!sessionSecretOk(env))return authUnavailable();
  await ensureUsersTable(env);
- if(!googleClientId(env))return err(503,"google_not_configured","Google sign-in is not available yet.");
+ if(!googleClientId(env)){await recordLoginLog(env,request,"Unknown","failed","google");return err(503,"google_not_configured","Google sign-in is not available yet.");}
  const body=await bodyJson(request);
  const claims=await verifyGoogleIdToken(env,body.credential);
- if(!claims)return err(401,"invalid_google_token","Google sign-in could not be verified. Please try again.");
+ if(!claims){await recordLoginLog(env,request,"Unknown","failed","google");return err(401,"invalid_google_token","Google sign-in could not be verified. Please try again.");}
  const email=String(claims.email).toLowerCase();let isNew=false;
  let user=await env.DB.prepare("SELECT * FROM users WHERE google_sub=?1").bind(claims.sub).first();
  if(!user)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
  if(user){
-   if(user.google_sub&&user.google_sub!==claims.sub)return err(409,"google_link_conflict","This email is linked to another Google account.");
+   if(user.google_sub&&user.google_sub!==claims.sub){await recordLoginLog(env,request,user.username,"failed","google");return err(409,"google_link_conflict","This email is linked to another Google account.");}
    if(!user.google_sub)await env.DB.prepare("UPDATE users SET google_sub=?2,email=COALESCE(email,?3),updated_at=?4 WHERE id=?1").bind(user.id,claims.sub,email,nowSec()).run();
  }else{
    let base=(String(claims.name||email.split("@")[0]).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
@@ -2025,27 +2110,29 @@ async function userGoogleLogin(env,request){
    await env.DB.prepare("INSERT INTO users (id,username,email,google_sub,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?6)").bind(user.id,username,email,claims.sub,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const token=await makeUserSession(env,user);
+ await recordLoginLog(env,request,user.username,"success","google");
  return json({...publicUser({...user,email:user.email||email}),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
 }
 
 async function userFacebookLogin(env,request){
+ if(!sessionSecretOk(env))return authUnavailable();
  await ensureUsersTable(env);
- if(!env.FACEBOOK_APP_ID||!env.FACEBOOK_APP_SECRET)return err(503,"facebook_not_configured","Facebook sign-in is not available yet.");
+ if(!env.FACEBOOK_APP_ID||!env.FACEBOOK_APP_SECRET){await recordLoginLog(env,request,"Unknown","failed","facebook");return err(503,"facebook_not_configured","Facebook sign-in is not available yet.");}
  const body=await bodyJson(request);const token=String(body.access_token||"");
- if(!token||token.length>2000)return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
+ if(!token||token.length>2000){await recordLoginLog(env,request,"Unknown","failed","facebook");return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");}
  const appToken=env.FACEBOOK_APP_ID+"|"+env.FACEBOOK_APP_SECRET;
  const debugUrl="https://graph.facebook.com/debug_token?input_token="+encodeURIComponent(token)+"&access_token="+encodeURIComponent(appToken);
- let debug;try{debug=await (await fetch(debugUrl)).json();}catch{return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
+ let debug;try{debug=await (await fetch(debugUrl)).json();}catch{await recordLoginLog(env,request,"Unknown","failed","facebook");return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
  const d=debug&&debug.data;
- if(!d||d.is_valid!==true||String(d.app_id)!==String(env.FACEBOOK_APP_ID)||!d.user_id||(d.expires_at&&d.expires_at<nowSec()))return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
- let me;try{me=await (await fetch("https://graph.facebook.com/me?fields=id,name,email,picture.type(large)&access_token="+encodeURIComponent(token))).json();}catch{return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
- if(!me||String(me.id)!==String(d.user_id))return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");
+ if(!d||d.is_valid!==true||String(d.app_id)!==String(env.FACEBOOK_APP_ID)||!d.user_id||(d.expires_at&&d.expires_at<nowSec())){await recordLoginLog(env,request,"Unknown","failed","facebook");return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");}
+ let me;try{me=await (await fetch("https://graph.facebook.com/me?fields=id,name,email,picture.type(large)&access_token="+encodeURIComponent(token))).json();}catch{await recordLoginLog(env,request,"Unknown","failed","facebook");return err(502,"facebook_unavailable","Facebook sign-in is unavailable. Please try again later.");}
+ if(!me||String(me.id)!==String(d.user_id)){await recordLoginLog(env,request,"Unknown","failed","facebook");return err(401,"invalid_facebook_token","Facebook sign-in could not be verified. Please try again.");}
  const email=me.email?String(me.email).toLowerCase():null;
  const picture=me.picture&&me.picture.data&&me.picture.data.url?String(me.picture.data.url):null;
  let isNew=false;let user=await env.DB.prepare("SELECT * FROM users WHERE facebook_id=?1").bind(String(me.id)).first();
  if(!user&&email)user=await env.DB.prepare("SELECT * FROM users WHERE lower(email)=lower(?1)").bind(email).first();
  if(user){
-   if(user.facebook_id&&String(user.facebook_id)!==String(me.id))return err(409,"facebook_link_conflict","This email is linked to another Facebook account.");
+   if(user.facebook_id&&String(user.facebook_id)!==String(me.id)){await recordLoginLog(env,request,user.username,"failed","facebook");return err(409,"facebook_link_conflict","This email is linked to another Facebook account.");}
    await env.DB.prepare("UPDATE users SET facebook_id=?2,email=COALESCE(email,?3),photo_data=COALESCE(photo_data,?4),updated_at=?5 WHERE id=?1").bind(user.id,String(me.id),email,picture,nowSec()).run();
  }else{
    let base=(String(me.name||(email?email.split("@")[0]:"user")).replace(/[^a-zA-Z0-9_.-]/g,"").slice(0,20)||"user");if(base.length<3)base+="410";
@@ -2055,6 +2142,7 @@ async function userFacebookLogin(env,request){
    await env.DB.prepare("INSERT INTO users (id,username,email,facebook_id,photo_data,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)").bind(user.id,username,email,String(me.id),picture,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
  const session=await makeUserSession(env,user);
+ await recordLoginLog(env,request,user.username,"success","facebook");
  return json({...publicUser({...user,email:user.email||email,photo_data:user.photo_data||picture||null}),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(session)});
 }
 async function userMe(env, request) {
@@ -2072,13 +2160,15 @@ async function userResetPassword(env, request) {
   const password = String(body.password || "");
   const confirm = String(body.confirm_password || "");
   const current = String(body.current_password || "");
+  if (passwordTooLong(password) || passwordTooLong(confirm) || passwordTooLong(current)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
   if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_change_pw", await ipScope(env, request), 10)) {
     return err(429, "rate_limited", "Too many attempts. Please try again later.");
   }
   const user = await env.DB.prepare("SELECT * FROM users WHERE lower(username) = lower(?1)").bind(username).first();
-  if (!user || !await verifyUserPassword(current, user.password_hash)) {
+  const currentOk = await verifyUserPassword(current, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+  if (!user || !currentOk) {
     return err(401, "invalid_login", "Username or current password is incorrect.");
   }
   await env.DB.prepare("UPDATE users SET password_hash = ?2, session_version = session_version + 1, updated_at = ?3 WHERE id = ?1").bind(user.id, await hashUserPassword(password), nowSec()).run();
@@ -2130,6 +2220,7 @@ async function sendResetEmail(env, email, code, kind = "reset") {
   }
 }
 async function userForgotPassword(env, request) {
+  if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const email = cleanStr(body.email, 120).toLowerCase();
@@ -2149,12 +2240,14 @@ async function userForgotPassword(env, request) {
   return answer;
 }
 async function userResetWithCode(env, request) {
+  if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const email = cleanStr(body.email, 120).toLowerCase();
   const code = cleanStr(body.code, 6);
   const password = String(body.password || "");
   const confirm = String(body.confirm_password || "");
+  if (passwordTooLong(password) || passwordTooLong(confirm)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
   const user = await env.DB.prepare("SELECT id FROM users WHERE lower(email) = lower(?1)").bind(email).first();
@@ -2173,6 +2266,7 @@ async function userResetWithCode(env, request) {
   return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
 }
 async function userVerifyRegistration(env, request) {
+  if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const email = cleanStr(body.email, 120).toLowerCase();
@@ -2437,11 +2531,29 @@ async function adminSpotlight(env, request, settings) {
   await activity(env, "spotlight_changed", "spotlight", null, null, null, { has_video: !!videoId });
   return json({ ok: true }, 200, NO_STORE);
 }
-async function adminActivityList(env) {
+// v99: Admin Activity + login logs are Owner/Super Admin only. Normal
+// Admin gets 403 here (and in the router); guest/user are already
+// denied by requireAdmin before this runs.
+async function adminActivityList(env, auth) {
+  const denied = requireSuperAdmin(auth);
+  if (denied) return denied;
+  await ensureLoginLogs(env);
   const { results } = await env.DB.prepare(
     "SELECT id, action, target_type, target_id, before_status, after_status, detail_json, created_at FROM admin_activity ORDER BY created_at DESC LIMIT 20"
   ).all();
-  return json({ activity: results }, 200, NO_STORE);
+  const logs = await env.DB.prepare(
+    "SELECT id, username, result, method, city, country, created_at FROM login_logs ORDER BY created_at DESC, rowid DESC LIMIT 100"
+  ).all();
+  const login_logs = (logs.results || []).map((r) => ({
+    id: r.id,
+    username: r.username || "Unknown",
+    result: r.result === "success" ? "success" : "failed",
+    method: ["password", "google", "facebook"].includes(r.method) ? r.method : "password",
+    city: r.city || "Unknown",
+    country: r.country || "Unknown",
+    created_at: r.created_at
+  }));
+  return json({ activity: results, login_logs }, 200, NO_STORE);
 }
 async function adminCleanup(env) {
   const cfg = b2Config(env);
@@ -2615,6 +2727,7 @@ async function spotlightUploadStart(env, request, settings) {
     size,
     exp: nowSec() + 3600
   })));
+  if (!sessionSecretOk(env)) { await env.DB.prepare("UPDATE storage_totals SET spotlight_bytes = MAX(0, spotlight_bytes - ?1) WHERE id = 1").bind(size).run(); return authUnavailable(); }
   const token = `${payload}.${await hmacHex(env.SESSION_SECRET, payload)}`;
   const uploadUrl = await presign(b2Config(env), "PUT", incomingKey, 600, {
     "content-type": contentType,
@@ -2626,6 +2739,7 @@ async function spotlightUploadComplete(env, request) {
   const body = await bodyJson(request);
   const token = typeof body.upload_token === "string" ? body.upload_token : "";
   const [payload, sig] = token.split(".");
+  if (!sessionSecretOk(env)) return authUnavailable();
   if (!payload || !sig || !timingSafeEqual(sig, await hmacHex(env.SESSION_SECRET, payload))) {
     return err(400, "invalid_token", "Upload session expired. Please try again.");
   }
@@ -2921,7 +3035,11 @@ async function handleRequest(request, env) {
         if (m && method === "POST") return await deleteTeam(env, m[1]);
         m = /^\/api\/admin\/teams\/(\d+)\/history$/.exec(path);
         if (m && method === "GET") return await teamHistory(env, m[1]);
-        if (path === "/api/admin/activity" && method === "GET") return await adminActivityList(env);
+        if (path === "/api/admin/activity" && method === "GET") {
+          const denied = requireSuperAdmin(auth);
+          if (denied) return denied;
+          return await adminActivityList(env, auth);
+        }
         if (path === "/api/admin/ai-manager" && method === "GET") return await aiManagerGet(env);
         if (path === "/api/admin/ai-manager" && method === "POST") return await aiManagerPost(env, request);
         m = /^\/api\/admin\/ai-manager\/([\w-]+)\/(approve|reject)$/.exec(path);
