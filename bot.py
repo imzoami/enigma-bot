@@ -842,6 +842,24 @@ def _mentions_bot(message: discord.Message) -> bool:
     return bool(bot.user) and any(u.id == bot.user.id for u in message.mentions)
 
 
+def _is_ai_chat_message(message: discord.Message, command_text=None) -> bool:
+    """AI chat wala message: @mention, display name, ya AI reply par reply.
+
+    Command wala message AI chat nahi hai. AI chat repeat par kabhi
+    delete nahi hoga, 5th par bhi nahi (Umair, 2026-12-29).
+    """
+    if command_text or not (message.content or "").strip():
+        return False
+    if message.content.strip().startswith(PREFIX):
+        return False
+    ref_id = message.reference.message_id if message.reference else None
+    if ref_id in AI_MSG_IDS:
+        return True
+    if _mentions_bot(message) and not message.mention_everyone:
+        return True
+    return _display_name_rest(message) is not None
+
+
 # Fancy naam fold karne ke liye: small caps, superscript, Cyrillic/Greek
 # lookalikes waghera plain letters ban jate hain, taake display name
 # "𝐄𝐧𝐢𝐠𝐦𝐚", "ᴇɴɪɢᴍᴀ" ya "Énigma" ho to bhi "Enigma hello" chale.
@@ -1521,7 +1539,7 @@ msg_times: dict[tuple, deque] = defaultdict(deque)  # (guild_id,user_id) -> time
 last_text: dict[tuple, tuple[str, int]] = {}         # (guild_id,user_id) -> (text,count)
 INVITE_RE = re.compile(r"(discord\.gg/|discord\.com/invite/)", re.I)
 SPAM_LIMIT, SPAM_WINDOW = 5, 5        # 5 messages in 5 seconds = spam
-REPEAT_LIMIT = 4                      # same message 4th time = warning; duplicate copies delete, first stays
+REPEAT_LIMIT = 5                      # same message 5th time = action; 2nd/3rd/4th stay (Umair rule)
 
 
 def is_mod(member: discord.Member) -> bool:
@@ -3743,6 +3761,7 @@ async def on_message(message: discord.Message):
                                 message.content.strip().lower())) and \
         await _is_app_owner(member.id)
     _is_link = "http://" in message.content or "https://" in message.content
+    _ai_chat = _is_ai_chat_message(message, command_text)
     if isinstance(member, discord.Member) and not (_staff and _is_link) and not _call_post:
         now = time.time()
         spam_key = (message.guild.id, member.id)
@@ -3753,26 +3772,28 @@ async def on_message(message: discord.Message):
 
         text = message.content.strip().lower()
         prev, count = last_text.get(spam_key, ("", 0))
-        count = count + 1 if text and text == prev else 1
-        last_text[spam_key] = (text, count)
+        if _ai_chat:
+            # AI chat repeat count mein nahi gina jayega aur kabhi
+            # repeat/fast-spam par delete nahi hoga (Umair).
+            count = 0
+        else:
+            count = count + 1 if text and text == prev else 1
+            last_text[spam_key] = (text, count)
 
-        # Repeat cycle (Umair): har 4 same message mein pehla baki,
-        # baqi 3 delete, 4th par warning. Teesre cycle ke 4th par
-        # warning ke saath 1 minute timeout.
-        _pos = (count - 1) % REPEAT_LIMIT + 1
-        _round = (count - 1) // REPEAT_LIMIT + 1
-        if count >= 2 and not command_text and not _owner_send and _pos in (2, 3):
-            if await _safe_delete_message(message, "Repeat spam"):
-                print(f"Repeat spam deleted guild={message.guild.id} "
-                      f"user={member.id} count={count}", flush=True)
-            return
+        # Repeat cycle (Umair, 2026-12-29): aam message par action
+        # sirf 5th same message par. 2nd/3rd/4th delete nahi honge.
+        # Har 5 ke cycle ke aakhir par warning/delete, teesre cycle
+        # (15th) par warning ke saath 1 minute timeout.
+        _pos = (count - 1) % REPEAT_LIMIT + 1 if count else 0
+        _round = (count - 1) // REPEAT_LIMIT + 1 if count else 0
 
         reason = None
         if INVITE_RE.search(message.content) and not _staff:
             reason = "invite links are not allowed"
-        elif len(times) > SPAM_LIMIT and not _staff:
+        elif len(times) > SPAM_LIMIT and not _staff and not _ai_chat:
             reason = "sending messages too fast"
-        elif count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT and not _owner_send:
+        elif (count >= REPEAT_LIMIT and _pos == REPEAT_LIMIT
+              and not _owner_send and not _ai_chat):
             reason = "repeating the same message"
 
         if reason:
