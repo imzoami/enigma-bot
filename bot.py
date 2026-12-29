@@ -2032,7 +2032,7 @@ async def _status_heartbeat():
                     "nick": (g.me.nick or "") if g.me else "",
                     "avatar": _safe_avatar(g),
                     "text_ch": len(g.text_channels), "voice_ch": len(g.voice_channels),
-                    "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"],
+                    "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"], "call_repeat": CALL_LINK_REPEAT and str(g.id) not in _SRV["call_repeat_off"],
                     "tone": _SRV["tone"].get(str(g.id), ""),
                     "tones": [[k, str(v[0])[:32]] for k, v in
                               list(all_tones(g.id).items())[:60]],
@@ -2080,14 +2080,14 @@ _dashboard_seen = set()
 
 # ---------------- per-server settings (server owner dashboard) ----------------
 _SRV_FILE = os.environ.get("SERVER_SETTINGS_FILE", os.path.join(BASE_DIR, "server_settings.json"))
-_SRV = {"paused": [], "maint": [], "blocked": {}, "tone": {}}
+_SRV = {"paused": [], "maint": [], "blocked": {}, "tone": {}, "call_repeat_off": []}
 
 
 def _srv_load():
     try:
         with open(_SRV_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        for k in ("paused", "maint"):
+        for k in ("paused", "maint", "call_repeat_off"):
             _SRV[k] = [str(x) for x in data.get(k, []) if str(x).isdigit()]
         _SRV["blocked"] = {str(g): [str(u) for u in us if str(u).isdigit()]
                            for g, us in data.get("blocked", {}).items() if isinstance(us, list)}
@@ -2399,7 +2399,7 @@ async def _repeat_call_link(message):
     kare). Selected channels = saved announcement channels; koi save
     na ho to kahin nahi jayegi (announcement wala hi rule)."""
     guild = getattr(message, "guild", None)
-    if not CALL_LINK_REPEAT or not guild or guild.id != CALL_LINK_GUILD_ID:
+    if not CALL_LINK_REPEAT or not guild or guild.id != CALL_LINK_GUILD_ID or str(guild.id) in _SRV["call_repeat_off"]:
         return None
     if getattr(message.author, "bot", False):
         return None
@@ -2547,6 +2547,11 @@ async def _server_exec(t, d, reqid=""):
             L = _SRV["maint"]
             if cmd == "maintenance_on" and gid not in L: L.append(gid)
             if cmd == "maintenance_off" and gid in L: L.remove(gid)
+            _srv_save()
+        elif cmd in ("callrepeat_on", "callrepeat_off"):
+            L = _SRV["call_repeat_off"]
+            if cmd == "callrepeat_off" and gid not in L: L.append(gid)
+            if cmd == "callrepeat_on" and gid in L: L.remove(gid)
             _srv_save()
         elif cmd == "stopmusic":
             vc = g.voice_client
