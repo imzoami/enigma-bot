@@ -12,6 +12,75 @@ function json(data, status = 200, extraHeaders = {}) {
 function err(status, code, message) {
   return json({ error: { code, message } }, status, { "cache-control": "no-store" });
 }
+
+// v85 security headers (ZAP/Nuclei findings fix, local only until Umair
+// approves deploy). CSP starts Report-Only: violations only log to the
+// browser console, nothing is blocked, so Turnstile / Google / Facebook
+// sign-in, owner welcome-card custom CSS, admin-entered https images and
+// direct-to-storage video upload keep working while the policy is proven.
+// Enforce later by renaming the header to Content-Security-Policy.
+// 'unsafe-inline' script/style is required today: inline theme script,
+// inline welcome popup script/style, inline style attributes and the
+// owner-editable welcome card CSS. img/media https: covers admin-entered
+// Spotlight/schedule image links and Google/Facebook profile photos;
+// connect *.backblazeb2.com covers the browser's direct presigned
+// video-upload PUT. microphone=(self) (not ()) keeps the AI Manager
+// voice button (browser speech recognition) working; camera and
+// geolocation are fully off, the site never uses them.
+var CSP_REPORT_ONLY = "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://accounts.google.com https://apis.google.com https://connect.facebook.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' blob: https:; connect-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://apis.google.com https://connect.facebook.net https://graph.facebook.com https://*.backblazeb2.com; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://www.facebook.com https://connect.facebook.net; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+var SECURITY_HEADERS = {
+  "content-security-policy-report-only": CSP_REPORT_ONLY,
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "camera=(), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()",
+  "cross-origin-opener-policy": "same-origin-allow-popups",
+  "x-permitted-cross-domain-policies": "none"
+};
+var ALLOWED_CORS_ORIGINS = new Set(["https://www.410jdc.com", "https://410jdc.com"]);
+function withSecurityHeaders(response, request) {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value);
+  const url = new URL(request.url);
+  if (url.protocol === "https:") {
+    headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+  }
+  // CORS: never "*". The site is same-origin (Pages proxies /api/), so
+  // only the two own origins are echoed back; any other Origin (or an
+  // upstream "*") gets no Access-Control-Allow-Origin at all.
+  headers.delete("access-control-allow-origin");
+  headers.delete("access-control-allow-credentials");
+  const origin = request.headers.get("origin");
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("access-control-allow-credentials", "true");
+  }
+  const vary = headers.get("vary");
+  if (!vary) headers.set("vary", "Origin");
+  else if (!/(^|,)\s*origin\s*(,|$)/i.test(vary)) headers.set("vary", vary + ", Origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+function corsPreflight(request) {
+  const origin = request.headers.get("origin");
+  const headers = new Headers({ "cache-control": "no-store", vary: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" });
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("access-control-allow-credentials", "true");
+    headers.set("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+    headers.set("access-control-allow-headers", "content-type, x-complete-token, x-csrf-token");
+    headers.set("access-control-max-age", "86400");
+  }
+  return withSecurityHeaders(new Response(null, { status: 204, headers }), request);
+}
+function isCorsPreflight(request) {
+  return request.method === "OPTIONS"
+    && !!request.headers.get("origin")
+    && !!request.headers.get("access-control-request-method");
+}
 var b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 function b64urlDecode(s) {
   s = s.replace(/-/g, "+").replace(/_/g, "/");
@@ -152,8 +221,17 @@ function validVideoDate(s) {
 }
 var cleanStr = (v, max) => typeof v === "string" ? v.trim().slice(0, max) : "";
 var SPOTLIGHT_IMAGE_MAX_MB = 5;
+var SCHEDULE_IMAGE_MAX_MB = 10;
+var IMAGE_TYPES = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 function jpegMagicOk(first16) {
   return !!first16 && first16.length >= 3 && first16[0] === 255 && first16[1] === 216 && first16[2] === 255;
+}
+function imageMagicOk(contentType, first16) {
+  if (!first16 || first16.length < 12) return false;
+  if (contentType === "image/jpeg") return jpegMagicOk(first16);
+  if (contentType === "image/png") return first16[0] === 137 && first16[1] === 80 && first16[2] === 78 && first16[3] === 71;
+  if (contentType === "image/webp") return String.fromCharCode(...first16.slice(0, 4)) === "RIFF" && String.fromCharCode(...first16.slice(8, 12)) === "WEBP";
+  return false;
 }
 
 // worker/src/ai.js
@@ -173,7 +251,7 @@ var WEBSITE_FACTS = [
   "Q: How do I Sign In / Create Account? A: Tap Sign In at the top corner. One card only: Sign In, or switch with Create Account. Create Account needs username, email and password, then enter the email code on the separate code screen. After email verify it shows Welcome to 410 JDC; normal login shows Welcome Back.",
   "Q: Can I sign in with Google/Facebook? A: If the Google button shows on the Sign In/Create Account card, tap it and choose the Google account; first time creates the account automatically, no email code. Facebook works the same only if Continue with Facebook button is visible; if it is not visible, Facebook sign-in is not available yet.",
   "Q: I forgot my password / code did not come? A: On Sign In tap Forgot Password, enter your email and follow the email code steps. For Create Account, check the same email inbox/spam for the code and enter it on the code screen. Never share your password or code with anyone, Support will never ask for it.",
-  "Q: What is in my Profile after login? A: Tap your avatar at the top: username, masked email, Change Photo, Remove Photo, Switch Account and Logout. Photo JPG/PNG/WebP, any size is auto-shrunk. Approved admins also see Admin Panel there; the owner also sees Manage Admins.",
+  "Q: What is in my Profile after login? A: Tap your avatar at the top: username, masked email, Change Photo, Remove Photo, Switch Account and Logout. Photo JPG/PNG/WebP, any size is auto-shrunk. Admins and Super Admins also see Admin Panel there; the Owner and Super Admins also see Manage Admins. Super Admin has a yellow ⭐ Super Admin badge. Everyone sees a Staff option in Profile (guests see Staff in the Sign In card) to view the Owner, Super Admins and Admins with photo, name and role badge only; no login is needed to view Staff and no email is shown.",
   "Q: What are the Tournament tabs? A: Registration, Registered Teams, Schedule, Ranking, Rules and Prize. Prize is only on the Prize tab, never in other tabs.",
   "Q: How do I register a team / join tournament? A: Tournament > Registration, no login needed (guest allowed). Choose 4 Players (4P) or 2 Players (2P), whichever is open, fill the form and tap Register Team. On success the team gets a serial number.",
   "Q: What are 4P registration fields? A: 4P: Club Name (required), Club Code (required), Country with flag (optional), Club Level, and Player 1-4 each with ID Name and Player ID (all required).",
@@ -191,7 +269,7 @@ var WEBSITE_FACTS = [
   "Q: Why is my video not showing / pending / approved? A: Uploaded video stays private for admin review. Approved video is Hidden by default and becomes public only when admin taps Show. A hidden approved video can still be selected by admin as Spotlight. Support cannot approve or show a video; wait for admin review.",
   "Q: What is Spotlight / Announcements? A: Admin posts Announcements and Spotlight (image or approved video) on Home. If empty, Spotlight/announcements are coming soon or no announcements right now; check Home for new updates.",
   "Q: How do I contact Support / ticket vs live chat? A: Support page ticket: send ticket, save the ticket code, use that code to check status, admin reply and send follow-up. Support Us live chat: floating chat button, no ticket code, chat stays after refresh. Give clear details: team name, serial, Player ID or club code if the issue is about registration, but never password/code.",
-  "Q: How do I become Admin / where is Admin Panel? A: There is no admin link and no admin password. First create/sign in to your website account. The owner approves accounts from Profile > Manage Admins (Approve Admin / Remove Admin). After approval, Admin Panel button appears in your Profile. Normal users do not see it. Approved admins cannot approve other admins; only the owner can. Remove Admin takes access away immediately.",
+  "Q: How do I become Admin / where is Admin Panel? A: There is no admin link and no admin password. First create/sign in to your website account. Roles: Owner at the top, then Super Admin (yellow ⭐ badge), then Admin. The Owner or a Super Admin approves accounts from Profile > Manage Admins (Make Admin / Make Super Admin / Remove Admin / Remove Super Admin). After approval, Admin Panel button appears in your Profile. Normal users do not see it. A normal Admin cannot manage admins, menu on/off or welcome card; Owner and Super Admin can. Super Admin has Owner level access but can never remove the Owner. Role change applies immediately.",
   "Q: I am admin but Admin Panel not showing? A: Sign in with the same approved account and tap your avatar/Profile. If still not showing, your account is not approved yet or approval was removed; ask the owner/admin through Support. Do not use any old admin link or password, they do not work.",
   "Q: Social links? A: Home > Follow Us shows only the social links admin has switched on. Use CURRENT SITE DATA socials; empty means that link is not shown. Never give personal accounts.",
   "Q: Privacy / Terms? A: Privacy Policy is at /privacy and Terms of Service at /terms, links in the footer. One logged-in account one team, duplicate Player ID rejected, videos reviewed before showing, admin decision final.",
@@ -218,8 +296,8 @@ function smartLocalReply(text, settings = {}) {
   // Admin approval first (before generic login/support)
   if (/(admin|approval|approve|manage admins)/.test(t) || /(ایڈمن|منظوری)/.test(raw)) {
     return pick(
-      "Admin Panel is by account approval only. There is no admin link or admin password.\nFirst Sign In with your account. The owner approves it from Profile > Manage Admins.\nAfter approval, Admin Panel appears in your Profile. Normal users do not see it.",
-      "Admin Panel sirf account approval se milta hai. Admin link ya admin password nahi hai.\nPehle apne account se Sign In karo. Owner Profile > Manage Admins se approve karega.\nApproval ke baad Admin Panel tumhare Profile mein ayega. Aam user ko nahi dikhta.",
+      "Admin Panel is by account approval only. There is no admin link or admin password.\nFirst Sign In with your account. Roles: Owner, then Super Admin (yellow badge), then Admin. The Owner or a Super Admin approves it from Profile > Manage Admins.\nAfter approval, Admin Panel appears in your Profile. Normal users do not see it.",
+      "Admin Panel sirf account approval se milta hai. Admin link ya admin password nahi hai.\nPehle apne account se Sign In karo. Owner ya Super Admin Profile > Manage Admins se approve karega.\nApproval ke baad Admin Panel tumhare Profile mein ayega. Aam user ko nahi dikhta.",
       "ایڈمن پینل صرف اکاؤنٹ منظوری سے ملتا ہے۔ ایڈمن لنک یا پاس ورڈ نہیں ہے۔\nپہلے اپنے اکاؤنٹ سے Sign In کریں۔ مالک Profile > Manage Admins سے منظور کرے گا۔\nمنظوری کے بعد Admin Panel آپ کے پروفائل میں آئے گا۔");
   }
   if (/(forgot|reset|recover|bhool|bhul).{0,40}password|password.{0,30}(forgot|reset|bhool|nahi|nhi|wrong|galat)|code.{0,30}(nahi|nhi|not|didn|spam|inbox)/.test(t) || /(پاس ورڈ|کوڈ)/.test(raw)) {
@@ -396,7 +474,7 @@ async function aiReply(env, userText, settings = {}) {
   if (isBlockedTopic(text)) return AI_REFUSAL;
   const local = smartLocalReply(text, settings);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password, owner approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + WEBSITE_FACTS + ctx;
+  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + WEBSITE_FACTS + ctx;
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
@@ -659,8 +737,8 @@ var menuOf = (s) => ({
   tournament: s["menu.tournament"] !== false,
   info: s["menu.info"] !== false
 });
-// v83 owner-only controls: Menu On/Off + first-open Welcome Card code.
-// Card HTML/CSS live in site_settings (DB), so the owner edits them in
+// v83 owner controls (v90: Owner + Super Admin): Menu On/Off + Welcome Card.
+// Card HTML/CSS live in site_settings (DB), so they edit them in
 // Admin and visitors get the new card immediately — no redeploy needed.
 // Empty html/css = built-in default card in index.html.
 var welcomeOf = (s) => ({
@@ -672,7 +750,7 @@ var welcomeOf = (s) => ({
 function validateWelcomeCode(html, css) {
   if (typeof html !== "string" || typeof css !== "string") return "Welcome card code must be text.";
   if (html.length > 30000 || css.length > 30000) return "Welcome card code is too long (max 30000 characters each).";
-  // Owner-only editor, but pasted code must never run script on visitors.
+  // Owner/Super-Admin editor, but pasted code must never run script on visitors.
   if (/<\s*(script|iframe|object|embed|base|meta|link|form)\b/i.test(html)) return "Script/iframe/form tags are not allowed in the welcome card. HTML and CSS only.";
   if (/\son\w+\s*=/i.test(html) || /javascript\s*:/i.test(html)) return "Event handlers and javascript: links are not allowed in the welcome card.";
   if (/<\/style|expression\s*\(|javascript\s*:|@import/i.test(css)) return "That CSS is not allowed in the welcome card.";
@@ -886,23 +964,29 @@ var SQL_KEY = (x) => `replace(lower(${x}), ' ', '')`;
 var TEAM_CONFLICT = `EXISTS (SELECT 1 FROM tournament_teams t WHERE t.id <> ?6 AND ((?1 <> '' AND ${SQL_KEY("t.club_code")} = ?1) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.players_json) THEN t.players_json ELSE '[]' END) p WHERE ${SQL_KEY("json_extract(p.value, '$.code')")} <> '' AND ${SQL_KEY("json_extract(p.value, '$.code')")} IN (?2, ?3, ?4, ?5))))`;
 var teamKeys = (team, id) => [idKey(team.code), ...[...team.players.map((p) => idKey(p.code)), "", "", "", ""].slice(0, 4), id];
 var alreadyRegistered = () => err(409, "already_registered", "Already registered: this club code or Player ID belongs to another team.");
-// v80 account-approval admin system: the owner account is always super
-// admin; any other account is admin only after owner approval (is_admin).
+// v90 role hierarchy: Owner (imzoami@gmail.com, top, can never be
+// removed/demoted by anyone) > Super Admin (is_super_admin column, owner
+// level access except removing the Owner) > Admin (is_admin column,
+// Admin Panel only) > User. Role is re-read from DB on every request
+// (currentUser), so a role change applies immediately.
 var OWNER_EMAIL = "imzoami@gmail.com";
-var isSuperAdmin = (user) => !!user && String(user.email || "").trim().toLowerCase() === OWNER_EMAIL;
-var isAdminUser = (user) => isSuperAdmin(user) || Number(user && user.is_admin) === 1;
+var isOwnerUser = (user) => !!user && String(user.email || "").trim().toLowerCase() === OWNER_EMAIL;
+var isSuperAdminUser = (user) => !!user && !isOwnerUser(user) && Number(user.is_super_admin) === 1;
+var canManageAdmins = (user) => isOwnerUser(user) || isSuperAdminUser(user);
+var isAdminUser = (user) => canManageAdmins(user) || Number(user && user.is_admin) === 1;
+var roleOf = (user) => isOwnerUser(user) ? "owner" : isSuperAdminUser(user) ? "super_admin"
+  : Number(user && user.is_admin) === 1 ? "admin" : "user";
 function publicUser(user) {
   if (!user) return null;
-  const superAdmin = isSuperAdmin(user);
-  const admin = superAdmin || Number(user.is_admin) === 1;
   return { username: user.username, email: user.email || null, photo: user.photo_data || user.photo || null,
-    is_admin: admin, is_super_admin: superAdmin, role: superAdmin ? "owner" : admin ? "admin" : "user" };
+    is_admin: isAdminUser(user), is_owner: isOwnerUser(user), is_super_admin: isSuperAdminUser(user),
+    role: roleOf(user) };
 }
 async function currentUser(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return null;
-  const user = await env.DB.prepare("SELECT id, username, email, is_admin, session_version FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, is_admin, is_super_admin, session_version FROM users WHERE id = ?1").bind(data.uid).first();
   return user && user.session_version === data.ver ? user : null;
 }
 var loginNeeded = () => err(401, "not_logged_in", "Please log in first.");
@@ -1057,7 +1141,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-28-layout-v84",
+    app_version: "2026-12-29-layout-v92",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1530,7 +1614,7 @@ async function requireAdmin(env, request, mutation) {
   const s = await loadSettings(env);
   const user = await currentUser(env, request);
   if (!user) return { error: err(401, "unauthorized", "Please sign in with an approved admin account.") };
-  if (!isAdminUser(user)) return { error: err(403, "admin_only", "Admin access only. The owner must approve your account first.") };
+  if (!isAdminUser(user)) return { error: err(403, "admin_only", "Admin access only. The Owner or a Super Admin must approve your account first.") };
   if (mutation) {
     const origin = request.headers.get("origin");
     if (origin) {
@@ -1544,37 +1628,71 @@ async function requireAdmin(env, request, mutation) {
   }
   return { settings: s, user };
 }
+// Owner + Super Admin gate (Manage Admins, Menu On/Off, Welcome Card).
+// Normal Admin is blocked here. Error code stays owner_only for compat.
 function requireSuperAdmin(auth) {
-  return isSuperAdmin(auth && auth.user) ? null
-    : err(403, "owner_only", "Only the owner account can do this.");
+  return canManageAdmins(auth && auth.user) ? null
+    : err(403, "owner_only", "Only the Owner or a Super Admin can do this.");
+}
+// v92 public Staff list: visitors (no login) see Owner > Super Admin >
+// Admin with photo + name + role only. Email/id/private fields are never
+// selected into the response. NO_STORE + fresh DB read, so a role change
+// shows in the list immediately. Manage Admins stays private Owner/Super.
+async function publicStaff(env) {
+  await ensureUsersTable(env);
+  const { results } = await env.DB.prepare(
+    "SELECT username, email, photo_data, is_admin, is_super_admin FROM users WHERE is_admin = 1 OR is_super_admin = 1 OR lower(trim(coalesce(email,''))) = ?1 LIMIT 500"
+  ).bind(OWNER_EMAIL).all();
+  const rank = (u) => isOwnerUser(u) ? 0 : isSuperAdminUser(u) ? 1 : 2;
+  const staff = results
+    .filter((u) => isAdminUser(u))
+    .sort((a, b) => rank(a) - rank(b) || String(a.username || "").localeCompare(String(b.username || "")))
+    .map((u) => ({ username: u.username, photo: u.photo_data || null,
+      is_admin: true, is_owner: isOwnerUser(u), is_super_admin: isSuperAdminUser(u),
+      role: roleOf(u) }));
+  return json({ staff }, 200, NO_STORE);
 }
 async function adminUsersList(env) {
   await ensureUsersTable(env);
   const { results } = await env.DB.prepare(
-    "SELECT id, username, email, is_admin, created_at, admin_approved_at FROM users ORDER BY created_at ASC LIMIT 500"
+    "SELECT id, username, email, is_admin, is_super_admin, photo_data, created_at, admin_approved_at FROM users ORDER BY created_at ASC LIMIT 500"
   ).all();
-  return json({ users: results.map((u) => ({ id: u.id, username: u.username, email: u.email || null,
-    is_admin: isAdminUser(u), is_super_admin: isSuperAdmin(u),
-    role: isSuperAdmin(u) ? "owner" : Number(u.is_admin) === 1 ? "admin" : "user",
+  return json({ users: results.map((u) => ({ id: u.id, username: u.username, email: u.email || null, photo: u.photo_data || null,
+    is_admin: isAdminUser(u), is_owner: isOwnerUser(u), is_super_admin: isSuperAdminUser(u),
+    role: roleOf(u),
     created_at: u.created_at, admin_approved_at: u.admin_approved_at || null })) }, 200, NO_STORE);
 }
-async function adminUserApprove(env, auth, id, approve) {
+// Role actions (Owner or Super Admin actor only):
+//   approve      -> Make Admin        (is_admin=1, super flag kept)
+//   revoke       -> Remove Admin      (is_admin=0, is_super_admin=0)
+//   make-super   -> Make Super Admin  (is_admin=1, is_super_admin=1)
+//   remove-super -> Remove Super Admin (is_super_admin=0, stays Admin)
+// The Owner account can never be changed/removed/demoted by anyone,
+// including the Owner and any Super Admin (403 owner_protected).
+async function adminUserApprove(env, auth, id, action) {
   const denied = requireSuperAdmin(auth);
   if (denied) return denied;
   await ensureUsersTable(env);
-  const target = await env.DB.prepare("SELECT id, username, email, is_admin FROM users WHERE id = ?1").bind(id).first();
+  const target = await env.DB.prepare("SELECT id, username, email, is_admin, is_super_admin FROM users WHERE id = ?1").bind(id).first();
   if (!target) return err(404, "not_found", "Account not found.");
-  if (isSuperAdmin(target)) {
-    if (!approve) return err(403, "owner_protected", "The owner account is always super admin and cannot be removed.");
-    return json({ ok: true, user: { id: target.id, username: target.username, email: target.email || null, is_admin: true, is_super_admin: true, role: "owner" } }, 200, NO_STORE);
+  if (isOwnerUser(target)) {
+    return err(403, "owner_protected", "The Owner account can never be removed or changed.");
   }
+  let isAdmin = Number(target.is_admin) === 1 ? 1 : 0;
+  let isSuper = Number(target.is_super_admin) === 1 ? 1 : 0;
+  if (action === "approve") isAdmin = 1;
+  else if (action === "revoke") { isAdmin = 0; isSuper = 0; }
+  else if (action === "make-super") { isAdmin = 1; isSuper = 1; }
+  else if (action === "remove-super") { isSuper = 0; isAdmin = 1; }
+  else return err(400, "invalid_role_action", "Unknown role action.");
   const now = nowSec();
-  await env.DB.prepare("UPDATE users SET is_admin = ?2, admin_approved_by = ?3, admin_approved_at = ?4, updated_at = ?5 WHERE id = ?1")
-    .bind(target.id, approve ? 1 : 0, approve ? auth.user.id : null, approve ? now : null, now).run();
-  await activity(env, approve ? "admin_approved" : "admin_revoked", "user", target.id, null, approve ? "admin" : "user",
-    `username=${target.username} email=${target.email || ""} by=${auth.user.email || auth.user.username}`);
+  await env.DB.prepare("UPDATE users SET is_admin = ?2, is_super_admin = ?3, admin_approved_by = ?4, admin_approved_at = ?5, updated_at = ?6 WHERE id = ?1")
+    .bind(target.id, isAdmin, isSuper, isAdmin ? auth.user.id : null, isAdmin ? now : null, now).run();
+  const after = { ...target, is_admin: isAdmin, is_super_admin: isSuper };
+  await activity(env, "admin_role_" + action.replace("-", "_"), "user", target.id, roleOf(target), roleOf(after),
+    `username=${target.username} email=${target.email || ""} by=${auth.user.email || auth.user.username} by_role=${roleOf(auth.user)}`);
   return json({ ok: true, user: { id: target.id, username: target.username, email: target.email || null,
-    is_admin: !!approve, is_super_admin: false, role: approve ? "admin" : "user" } }, 200, NO_STORE);
+    is_admin: isAdminUser(after), is_owner: false, is_super_admin: isSuperAdminUser(after), role: roleOf(after) } }, 200, NO_STORE);
 }
 
 async function ensureVideoVisibility(env) {
@@ -1740,6 +1858,7 @@ async function ensureUsersTable(env) {
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN facebook_id TEXT").run(); } catch {}
   await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS users_facebook_id ON users (facebook_id) WHERE facebook_id IS NOT NULL").run();
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0").run(); } catch {}
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_by TEXT").run(); } catch {}
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_at INTEGER").run(); } catch {}
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS password_reset_codes (
@@ -1865,7 +1984,7 @@ async function userMe(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return json({ user: null }, 200, NO_STORE);
-  const user = await env.DB.prepare("SELECT id, username, email, is_admin, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, is_admin, is_super_admin, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
   if (!user || user.session_version !== data.ver) return json({ user: null }, 200, NO_STORE);
   return json({ user: publicUser(user) }, 200, NO_STORE);
 }
@@ -2261,7 +2380,7 @@ async function adminCleanup(env) {
      FROM videos`
   ).first();
   const cleanupSettings = await loadSettings(env);
-  const spotlightBytes = cleanupSettings["spotlight.file_key"] ? Number(cleanupSettings["spotlight.file_size"]) || 0 : 0;
+  const spotlightBytes = (cleanupSettings["spotlight.file_key"] ? Number(cleanupSettings["spotlight.file_size"]) || 0 : 0) + (cleanupSettings["schedule.file_key"] ? Number(cleanupSettings["schedule.file_size"]) || 0 : 0);
   await env.DB.prepare(
     "UPDATE storage_totals SET pending_reserved_bytes = ?1, approved_bytes = ?2, spotlight_bytes = ?3 WHERE id = 1"
   ).bind(sums.pending, sums.approved, spotlightBytes).run();
@@ -2380,15 +2499,19 @@ async function mediaRoute(env, request, id) {
 var SPOTLIGHT_TOTAL_CAP = 9728 * MB;
 async function spotlightUploadStart(env, request, settings) {
   const body = await bodyJson(request);
-  const kind = cleanStr(body.kind, 10);
+  // v89: same B2 presigned upload also serves the Schedule gallery picture.
+  const target = body.target === "schedule" ? "schedule" : "spotlight";
+  const kind = target === "schedule" ? "image" : cleanStr(body.kind, 10);
   const contentType = cleanStr(body.content_type, 60);
   const size = Number(body.size_bytes);
   const caps = capsOf(settings);
   if (kind === "image") {
-    if (contentType !== "image/jpeg") return err(415, "wrong_type", "Spotlight image must be a JPG file.");
+    const maxMb = target === "schedule" ? SCHEDULE_IMAGE_MAX_MB : SPOTLIGHT_IMAGE_MAX_MB;
+    const typeOk = target === "schedule" ? !!IMAGE_TYPES[contentType] : contentType === "image/jpeg";
+    if (!typeOk) return err(415, "wrong_type", target === "schedule" ? "Schedule picture must be a JPG, PNG or WebP image." : "Spotlight image must be a JPG file.");
     if (!Number.isInteger(size) || size <= 0) return err(400, "invalid_size", "Invalid image file.");
-    if (size > SPOTLIGHT_IMAGE_MAX_MB * MB) {
-      return err(413, "too_large", `This image is too large. Maximum size is ${SPOTLIGHT_IMAGE_MAX_MB} MB.`);
+    if (size > maxMb * MB) {
+      return err(413, "too_large", `This image is too large. Maximum size is ${maxMb} MB.`);
     }
   } else if (kind === "video") {
     if (!VIDEO_TYPES[contentType]) return err(415, "wrong_type", MSG.wrongType);
@@ -2405,10 +2528,11 @@ async function spotlightUploadStart(env, request, settings) {
      RETURNING spotlight_bytes`
   ).bind(size, SPOTLIGHT_TOTAL_CAP).first();
   if (!reserved) return err(503, "storage_full", MSG.storageFull);
-  const ext = kind === "image" ? "jpg" : VIDEO_TYPES[contentType];
-  const incomingKey = `spotlight/incoming/${uuid()}.${ext}`;
+  const ext = kind === "image" ? IMAGE_TYPES[contentType] : VIDEO_TYPES[contentType];
+  const incomingKey = `${target}/incoming/${uuid()}.${ext}`;
   const payload = b64url(new TextEncoder().encode(JSON.stringify({
     key: incomingKey,
+    target,
     kind,
     content_type: contentType,
     size,
@@ -2454,15 +2578,17 @@ async function spotlightUploadComplete(env, request) {
   const head = await b2Head(cfg, data.key);
   if (!head) return fail("Upload was not received. Please try again.");
   if (head.size !== data.size) return fail("Uploaded file size does not match. Please try again.");
+  const target = data.target === "schedule" ? "schedule" : "spotlight";
+  const imageMsg = target === "schedule" ? "Schedule picture must be a JPG, PNG or WebP image." : "Spotlight image must be a JPG file.";
   if (head.contentType && head.contentType !== data.content_type) {
-    return fail(data.kind === "image" ? "Spotlight image must be a JPG file." : MSG.wrongType);
+    return fail(data.kind === "image" ? imageMsg : MSG.wrongType);
   }
   const rangeRes = await b2GetRange(cfg, data.key, 0, 15);
   const first16 = new Uint8Array(await rangeRes.arrayBuffer());
-  const magic = data.kind === "image" ? jpegMagicOk(first16) : magicOk(data.content_type, first16);
-  if (!magic) return fail(data.kind === "image" ? "Spotlight image must be a JPG file." : MSG.wrongType);
-  const ext = data.kind === "image" ? "jpg" : VIDEO_TYPES[data.content_type];
-  const finalKey = `spotlight/current-${uuid()}.${ext}`;
+  const magic = data.kind === "image" ? imageMagicOk(data.content_type, first16) : magicOk(data.content_type, first16);
+  if (!magic) return fail(data.kind === "image" ? imageMsg : MSG.wrongType);
+  const ext = data.kind === "image" ? IMAGE_TYPES[data.content_type] : VIDEO_TYPES[data.content_type];
+  const finalKey = `${target}/current-${uuid()}.${ext}`;
   await b2Copy(cfg, data.key, finalKey);
   const finalHead = await b2Head(cfg, finalKey);
   try {
@@ -2470,13 +2596,17 @@ async function spotlightUploadComplete(env, request) {
   } catch {
   }
   const settings = await loadSettings(env);
-  const oldKey = settings["spotlight.file_key"] || "";
-  const oldSize = oldKey ? Number(settings["spotlight.file_size"]) || 0 : 0;
-  await setSetting(env, "spotlight.file_key", finalKey, false);
-  await setSetting(env, "spotlight.file_kind", data.kind, true);
-  await setSetting(env, "spotlight.file_size", data.size, false);
-  await setSetting(env, "spotlight.file_etag", finalHead ? finalHead.etag : head.etag, false);
-  await setSetting(env, "spotlight.file_content_type", data.content_type, false);
+  const oldKey = settings[`${target}.file_key`] || "";
+  const oldSize = oldKey ? Number(settings[`${target}.file_size`]) || 0 : 0;
+  await setSetting(env, `${target}.file_key`, finalKey, false);
+  await setSetting(env, `${target}.file_kind`, data.kind, true);
+  await setSetting(env, `${target}.file_size`, data.size, false);
+  await setSetting(env, `${target}.file_etag`, finalHead ? finalHead.etag : head.etag, false);
+  await setSetting(env, `${target}.file_content_type`, data.content_type, false);
+  if (target === "schedule") {
+    const tour = { ...(settings["tournament.data"] || {}), schedule_picture: "/schedule-media" };
+    await setSetting(env, "tournament.data", tour, true);
+  }
   await bumpSettingsVersion(env, settings);
   if (oldKey && oldKey !== finalKey) {
     try {
@@ -2491,62 +2621,67 @@ async function spotlightUploadComplete(env, request) {
   }
   await activity(
     env,
-    "spotlight_changed",
-    "spotlight",
+    target === "schedule" ? "schedule_picture_changed" : "spotlight_changed",
+    target,
     null,
     oldKey ? "replaced" : "none",
     data.kind,
     { size_bytes: data.size }
   );
-  return json({ ok: true, kind: data.kind, url: "/spotlight-media" }, 200, NO_STORE);
+  return json({ ok: true, kind: data.kind, url: target === "schedule" ? "/schedule-media" : "/spotlight-media" }, 200, NO_STORE);
 }
-async function spotlightFileDelete(env) {
+async function spotlightFileDelete(env, target = "spotlight") {
   const settings = await loadSettings(env);
-  const oldKey = settings["spotlight.file_key"] || "";
-  const oldSize = oldKey ? Number(settings["spotlight.file_size"]) || 0 : 0;
+  const oldKey = settings[`${target}.file_key`] || "";
+  const oldSize = oldKey ? Number(settings[`${target}.file_size`]) || 0 : 0;
   if (oldKey) {
     try {
       await b2Delete(b2Config(env), oldKey);
     } catch {
     }
     await purgeMediaCache({
-      id: "spotlight",
-      approved_etag: settings["spotlight.file_etag"] || "",
+      id: target,
+      approved_etag: settings[`${target}.file_etag`] || "",
       size_bytes: oldSize
     });
   }
-  await setSetting(env, "spotlight.file_key", "", false);
-  await setSetting(env, "spotlight.file_kind", "", true);
-  await setSetting(env, "spotlight.file_size", 0, false);
-  await setSetting(env, "spotlight.file_etag", "", false);
-  await setSetting(env, "spotlight.file_content_type", "", false);
+  await setSetting(env, `${target}.file_key`, "", false);
+  await setSetting(env, `${target}.file_kind`, "", true);
+  await setSetting(env, `${target}.file_size`, 0, false);
+  await setSetting(env, `${target}.file_etag`, "", false);
+  await setSetting(env, `${target}.file_content_type`, "", false);
+  if (target === "schedule") {
+    const tour = { ...(settings["tournament.data"] || {}) };
+    if (tour.schedule_picture === "/schedule-media") tour.schedule_picture = "";
+    await setSetting(env, "tournament.data", tour, true);
+  }
   if (oldSize) {
     await env.DB.prepare(
       "UPDATE storage_totals SET spotlight_bytes = MAX(0, spotlight_bytes - ?1) WHERE id = 1"
     ).bind(oldSize).run();
   }
   await bumpSettingsVersion(env, settings);
-  await activity(env, "spotlight_changed", "spotlight", null, "file", "removed");
+  await activity(env, target === "schedule" ? "schedule_picture_changed" : "spotlight_changed", target, null, "file", "removed");
   return json({ ok: true }, 200, NO_STORE);
 }
-async function spotlightMedia(env, request) {
+async function spotlightMedia(env, request, target = "spotlight") {
   const settings = await loadSettings(env);
-  if (!menuOf(settings).home) return err(404, "not_found", "Not found.");
-  const key = settings["spotlight.file_key"] || "";
+  if (target === "schedule" ? !menuOf(settings).tournament : !menuOf(settings).home) return err(404, "not_found", "Not found.");
+  const key = settings[`${target}.file_key`] || "";
   if (!key) return err(404, "not_found", "Not found.");
   const file = {
-    id: "spotlight",
+    id: target,
     approved_key: key,
-    approved_etag: settings["spotlight.file_etag"] || "",
-    size_bytes: Number(settings["spotlight.file_size"]) || 0,
-    content_type: settings["spotlight.file_content_type"] || "application/octet-stream"
+    approved_etag: settings[`${target}.file_etag`] || "",
+    size_bytes: Number(settings[`${target}.file_size`]) || 0,
+    content_type: settings[`${target}.file_content_type`] || "application/octet-stream"
   };
   const caps = capsOf(settings);
   const size = file.size_bytes;
   const baseHeaders = {
     "content-type": file.content_type,
     "accept-ranges": "bytes",
-    etag: `"${file.approved_etag || "spotlight"}"`,
+    etag: `"${file.approved_etag || target}"`,
     "cache-control": "public, max-age=300"
   };
   if (request.method === "HEAD") {
@@ -2566,7 +2701,7 @@ async function spotlightMedia(env, request) {
   try {
     firstChunk = await getChunk(env, file, chunkIndexes[0], caps);
   } catch {
-    return err(502, "media_error", "Spotlight is temporarily unavailable. Please try again later.");
+    return err(502, "media_error", "Picture is temporarily unavailable. Please try again later.");
   }
   if (firstChunk === null) return err(503, "media_budget", MSG.mediaBudget);
   const stream = new ReadableStream({
@@ -2594,6 +2729,11 @@ async function spotlightMedia(env, request) {
 }
 var index_default = {
   async fetch(request, env) {
+    if (isCorsPreflight(request)) return corsPreflight(request);
+    return withSecurityHeaders(await handleRequest(request, env), request);
+  }
+};
+async function handleRequest(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
@@ -2602,6 +2742,7 @@ var index_default = {
       if (path === "/api/public/menu" && method === "GET") return await publicMenu(env);
       if (path === "/api/public/welcome" && method === "GET") return await publicWelcome(env);
       if (path === "/api/public/videos" && method === "GET") return await publicVideos(env, url);
+      if (path === "/api/public/staff" && method === "GET") return await publicStaff(env);
       let m = /^\/api\/public\/videos\/([\w-]+)$/.exec(path);
       if (m && method === "GET") return await publicVideo(env, m[1]);
       if (path === "/api/uploads/start" && method === "POST") return await uploadStart(env, request);
@@ -2637,6 +2778,7 @@ var index_default = {
       if (path === "/api/tickets/status" && method === "GET") return await ticketStatus(env, request, url);
       if (path === "/api/tickets/follow-up" && method === "POST") return await ticketFollowUp(env, request);
       if (path === "/spotlight-media" && (method === "GET" || method === "HEAD")) return await spotlightMedia(env, request);
+      if (path === "/schedule-media" && (method === "GET" || method === "HEAD")) return await spotlightMedia(env, request, "schedule");
       m = /^\/media\/([\w-]+)$/.exec(path);
       if (m && (method === "GET" || method === "HEAD")) return await mediaRoute(env, request, m[1]);
       if (path.startsWith("/api/admin/")) {
@@ -2659,8 +2801,8 @@ var index_default = {
           if (denied) return denied;
           return await adminUsersList(env);
         }
-        m = /^\/api\/admin\/users\/([\w-]+)\/(approve|revoke)$/.exec(path);
-        if (m && method === "POST") return await adminUserApprove(env, auth, m[1], m[2] === "approve");
+        m = /^\/api\/admin\/users\/([\w-]+)\/(approve|revoke|make-super|remove-super)$/.exec(path);
+        if (m && method === "POST") return await adminUserApprove(env, auth, m[1], m[2]);
         if (path === "/api/admin/videos" && method === "GET") return await adminVideos(env, url);
         m = /^\/api\/admin\/videos\/([\w-]+)\/visibility$/.exec(path);
         if (m && method === "POST") return await adminVideoVisibility(env, request, m[1]);
@@ -2693,6 +2835,9 @@ var index_default = {
         if (path === "/api/admin/spotlight/upload/start" && method === "POST") return await spotlightUploadStart(env, request, s);
         if (path === "/api/admin/spotlight/upload/complete" && method === "POST") return await spotlightUploadComplete(env, request);
         if (path === "/api/admin/spotlight/file" && method === "DELETE") return await spotlightFileDelete(env);
+        if (path === "/api/admin/schedule-picture/upload/start" && method === "POST") return await spotlightUploadStart(env, request, s);
+        if (path === "/api/admin/schedule-picture/upload/complete" && method === "POST") return await spotlightUploadComplete(env, request);
+        if (path === "/api/admin/schedule-picture/file" && method === "DELETE") return await spotlightFileDelete(env, "schedule");
         m = /^\/api\/admin\/teams\/(\d+)\/edit$/.exec(path);
         if (m && method === "POST") return await editTeam(env, request, m[1], true);
         m = /^\/api\/admin\/teams\/(\d+)\/delete$/.exec(path);
@@ -2717,8 +2862,7 @@ var index_default = {
       }
       return err(500, "server_error", "Something went wrong. Please try again later.");
     }
-  }
-};
+}
 export {
   index_default as default
 };
