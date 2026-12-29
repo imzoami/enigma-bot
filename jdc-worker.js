@@ -235,8 +235,39 @@ function imageMagicOk(contentType, first16) {
 }
 
 // worker/src/ai.js
-var AI_FALLBACK = "Thank you for your message. Our team will read it and reply here. Please save your ticket code and check back for the admin reply.";
-var AI_REFUSAL = "I can only help with the 410 JUTTDONTCARE club and this website: club joining, Tournament, Registration, Registered Teams, Prize, Schedule, Ranking, Rules, Videos, Sign In/Create Account, Admin approval, Announcements, Spotlight, Support and social links. For anything else, please wait for the admin reply on your ticket.";
+// v95: Support AI controls the whole reply. No generic admin-wait fallback.
+// Language of the visitor decides the reply language (Roman Urdu / Urdu / English).
+function supportLang(text, history = []) {
+  const raw = String(text || "");
+  if (/[\u0600-\u06FF]/.test(raw)) return "ur";
+  const t = " " + raw.toLowerCase() + " ";
+  const roman = /\b(mujhe|muja|muje|smjao|samjhao|samjha|smj|samajh|nhi|nahi|nai|kese|kaise|kaisay|kahan|karun|karoon|batao|btayo|hai|hain|kya|mera|meri|karna|chahiye|chahiya|kab|kyun|kyo|wala|wali|dikh|dikha|lagana|dalna|bhej|shamil|inaam|karo|bhai|yar|acha|theek|thik|matlab|phir|abhi|wala|gaya|gayi|aya|aaya|hoga|sakta|sakti|chahye|btao|btana|samjao|smjhao)\b/;
+  if (roman.test(t)) return "ru";
+  // Very short follow-ups ("ok", "?", "yes") keep the language of the chat.
+  if (raw.trim().length <= 12 && Array.isArray(history)) {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const h = history[i];
+      if (h && (h.sender === "player" || h.role === "user")) {
+        const hl = supportLang(h.body || h.content || "", []);
+        if (hl !== "en") return hl;
+        break;
+      }
+    }
+  }
+  return "en";
+}
+function supportFallback(text, history = []) {
+  const lang = supportLang(text, history);
+  if (lang === "ru") return "Main yahi tumhein jawab dunga, admin ka wait nahi karna.\nBatao kis cheez mein masla hai: club join, Tournament Registration, video upload, ya Sign In?\nJo cheez chahiye us ka naam likh do, main asaan steps mein samjha dunga.";
+  if (lang === "ur") return "میں یہیں آپ کو جواب دوں گا، ایڈمن کا انتظار نہیں کرنا۔\nبتائیں کس چیز میں مسئلہ ہے: کلب جوائن، Tournament Registration، ویڈیو اپلوڈ، یا Sign In؟\nجو چیز چاہیے اس کا نام لکھ دیں، میں آسان مراحل میں سمجھا دوں گا۔";
+  return "I will answer you right here, you do not need to wait for anyone.\nTell me what you need help with: joining the club, Tournament Registration, uploading a video, or Sign In.\nWrite the topic name and I will explain it in easy steps.";
+}
+function supportRefusal(text, history = []) {
+  const lang = supportLang(text, history);
+  if (lang === "ru") return "Main sirf 410 JUTTDONTCARE club aur is website ki help kar sakta hoon: club join, Tournament, Registration, Registered Teams, Prize, Schedule, Ranking, Rules, Videos, Sign In/Create Account, Admin approval aur Support.\nIn mein se jo cheez chahiye, us ka naam likh do, main yahi samjha dunga.";
+  if (lang === "ur") return "میں صرف 410 JUTTDONTCARE کلب اور اس ویب سائٹ کی مدد کر سکتا ہوں: کلب جوائن، Tournament، Registration، Registered Teams، Prize، Schedule، Ranking، Rules، Videos، Sign In/Create Account اور Support۔\nان میں سے جو چیز چاہیے اس کا نام لکھ دیں، میں یہیں سمجھا دوں گا۔";
+  return "I can only help with the 410 JUTTDONTCARE club and this website: club joining, Tournament, Registration, Registered Teams, Prize, Schedule, Ranking, Rules, Videos, Sign In/Create Account, Admin approval and Support.\nTell me which of these you need and I will explain it right here.";
+}
 // Support knowledge / FAQs (internal only — not a public FAQ section).
 // Written as question -> answer so Support can match visitor questions.
 var WEBSITE_FACTS = [
@@ -266,15 +297,15 @@ var WEBSITE_FACTS = [
   "Q: What are the Rules? A: Tournament > Rules, open without login, numbered rules added by admin. If CURRENT SITE DATA rules are empty, no rules are added yet. Always follow the Rules tab and admin decision.",
   "Q: Tournament name? A: Use CURRENT SITE DATA tournament name. If not set, tournament name will be added by admin; do not invent a name.",
   "Q: How do I upload a video? A: Videos menu, add title and date, Ludo username/ID optional, select video, complete verification, tap Upload. Verification is only on Videos upload, never on Support or Sign In.",
-  "Q: Why is my video not showing / pending / approved? A: Uploaded video stays private for admin review. Approved video is Hidden by default and becomes public only when admin taps Show. A hidden approved video can still be selected by admin as Spotlight. Support cannot approve or show a video; wait for admin review.",
+  "Q: Why is my video not showing / pending / approved? A: Uploaded video stays private for admin review. Approved video is Hidden by default and becomes public only when admin taps Show. A hidden approved video can still be selected by admin as Spotlight. Support cannot approve or show a video; explain that it stays private until admin Shows it.",
   "Q: What is Spotlight / Announcements? A: Admin posts Announcements and Spotlight (image or approved video) on Home. If empty, Spotlight/announcements are coming soon or no announcements right now; check Home for new updates.",
-  "Q: How do I contact Support / ticket vs live chat? A: Support page ticket: send ticket, save the ticket code, use that code to check status, admin reply and send follow-up. Support Us live chat: floating chat button, no ticket code, chat stays after refresh. Give clear details: team name, serial, Player ID or club code if the issue is about registration, but never password/code.",
+  "Q: How do I contact Support / ticket vs live chat? A: Support page ticket: send ticket, save the ticket code, use that code to check status and send follow-up; Support AI answers in the ticket itself. Support Us live chat: floating chat button, no ticket code, chat stays after refresh. Give clear details: team name, serial, Player ID or club code if the issue is about registration, but never password/code.",
   "Q: How do I become Admin / where is Admin Panel? A: There is no admin link and no admin password. First create/sign in to your website account. Roles: Owner at the top, then Super Admin (yellow ⭐ badge), then Admin. The Owner or a Super Admin approves accounts from Profile > Manage Admins (Make Admin / Make Super Admin / Remove Admin / Remove Super Admin). After approval, Admin Panel button appears in your Profile. Normal users do not see it. A normal Admin cannot manage admins, menu on/off or welcome card; Owner and Super Admin can. Super Admin has Owner level access but can never remove the Owner. Role change applies immediately.",
   "Q: I am admin but Admin Panel not showing? A: Sign in with the same approved account and tap your avatar/Profile. If still not showing, your account is not approved yet or approval was removed; ask the owner/admin through Support. Do not use any old admin link or password, they do not work.",
   "Q: Social links? A: Home > Follow Us shows only the social links admin has switched on. Use CURRENT SITE DATA socials; empty means that link is not shown. Never give personal accounts.",
   "Q: Privacy / Terms? A: Privacy Policy is at /privacy and Terms of Service at /terms, links in the footer. One logged-in account one team, duplicate Player ID rejected, videos reviewed before showing, admin decision final.",
   "Q: Website/page not opening or old design showing? A: Refresh the page once and check you are on https://www.410jdc.com. If a menu is missing, admin may have switched it off. If it still fails, send Support ticket with page name and what error shows.",
-  "Never invent facts, dates, prize, schedule, rules, ranking, links or team details. If answer is not in these FAQs or CURRENT SITE DATA, say admin will check/reply on Support ticket. Never internal/backend/code/hosting/password/token/personal/admin private data. Never claim admin approved/resolved/done something."
+  "Never invent facts, dates, prize, schedule, rules, ranking, links or team details. If answer is not in these FAQs or CURRENT SITE DATA, ask one clear question in the visitor language and explain what you can help with. Never tell the visitor to wait for an admin reply. Never internal/backend/code/hosting/password/token/personal/admin private data. Never claim admin approved/resolved/done something."
 ].join("\n");
 var BLOCKED = /\b(password|passwd|token|api[\s-]?key|secret|credential|backend|source code|codebase|server|hosting|host|storage|bucket|payload|database|admin panel login|personal|phone number|address|salary|income)\b/i;
 function isBlockedTopic(text) {
@@ -284,15 +315,36 @@ function isBlockedTopic(text) {
   if (/\b(admin|approval|approve)\b/i.test(t) && !/\b(password|token|secret|credential)\b/i.test(t)) return false;
   return BLOCKED.test(t);
 }
-function smartLocalReply(text, settings = {}) {
+function smartLocalReply(text, settings = {}, history = []) {
   const raw = String(text || "");
   const t = raw.toLowerCase();
-  const urduScript = /[\u0600-\u06FF]/.test(raw);
-  const urdu = urduScript || /\b(kese|kaise|kaisay|kahan|karun|karoon|batao|btayo|hai|kya|mera|meri|nahi|nhi|karna|chahiye|chahiya|kab|kyun|kyo|wala|wali|dikh|dikha|lagana|dalna|bhej|shamil|inaam)\b/.test(t);
+  const lang = supportLang(raw, history);
+  const urduScript = lang === "ur";
+  const urdu = lang !== "en";
   const td = settings["tournament.data"] || {};
   const reg4 = settings["reg_4p_enabled"] !== false;
   const reg2 = settings["reg_2p_enabled"] !== false;
   const pick = (en, ru, ur) => urduScript ? (ur || ru) : urdu ? ru : en;
+  // v95: "smj nhi ai / muja smjao / explain" -> re-explain the previous
+  // topic in easy words, using conversation history. Never generic.
+  if (/(smj|samajh|samjha|smjao|samjhao|samjao|smjhao|explain|understand|matlab|clear nahi|clear nhi)/.test(t) || /(سمجھ|وضاحت)/.test(raw)) {
+    const prevUser = [...(history || [])].reverse().find((h) => h && (h.sender === "player" || h.role === "user") && !/(smj|samajh|samjha|smjao|samjhao|explain|understand)/i.test(String(h.body || h.content || "")));
+    const prevAi = [...(history || [])].reverse().find((h) => h && (h.sender === "ai" || h.role === "assistant"));
+    const topicText = prevUser ? String(prevUser.body || prevUser.content || "") : "";
+    const again = topicText ? smartLocalReply(topicText, settings, []) : null;
+    if (again) return pick(
+      "No problem, I will explain it in easy steps:\n" + again,
+      "Koi baat nahi, main asaan lafzon mein phir samjhata hoon:\n" + again,
+      "کوئی بات نہیں، میں آسان الفاظ میں پھر سمجھاتا ہوں:\n" + again);
+    if (prevAi && String(prevAi.body || prevAi.content || "").trim()) return pick(
+      "No problem. In short: " + String(prevAi.body || prevAi.content).split("\n")[0] + "\nTell me which part is not clear: club join, Registration, video upload, or Sign In. I will explain only that part, step by step.",
+      "Koi baat nahi. Short mein ye hai: " + String(prevAi.body || prevAi.content).split("\n")[0] + "\nBatao konsa hissa samajh nahi aya: club join, Registration, video upload, ya Sign In. Main sirf wahi hissa step by step samjha dunga.",
+      "کوئی بات نہیں۔ مختصر یہ ہے: " + String(prevAi.body || prevAi.content).split("\n")[0] + "\nبتائیں کون سا حصہ سمجھ نہیں آیا، میں صرف وہی حصہ مرحلہ وار سمجھا دوں گا۔");
+    return pick(
+      "No problem, I will explain it here. This website is for the 410 JUTT DON'T CARE Ludo Star club, Club ID 1644607.\nMenus are Home, Videos, Support, Tournament and Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
+      "Koi baat nahi, main yahi samjha deta hoon. Ye website 410 JUTT DON'T CARE Ludo Star club ki hai, Club ID 1644607 hai.\nMenu ye hain: Home, Videos, Support, Tournament aur Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
+      "کوئی بات نہیں، میں یہیں سمجھا دیتا ہوں۔ یہ ویب سائٹ 410 JUTT DON'T CARE Ludo Star کلب کی ہے، Club ID 1644607 ہے۔\nمینو یہ ہیں: Home، Videos، Support، Tournament اور Info۔\nبتائیں کس چیز کو سمجھاؤں؟");
+  }
   // Admin approval first (before generic login/support)
   if (/(admin|approval|approve|manage admins)/.test(t) || /(ایڈمن|منظوری)/.test(raw)) {
     return pick(
@@ -415,9 +467,9 @@ function smartLocalReply(text, settings = {}) {
   }
   if (/(ticket|support|reply|jawab|status|live chat)/.test(t)) {
     return pick(
-      "Support ticket: send it on Support page and save your ticket code to check status and admin reply.\nSupport Us live chat has no ticket code and stays after refresh.\nWrite team name/serial or Player ID if your issue is about registration. Never share password or code.",
-      "Support ticket Support page se bhejo aur ticket code save kar lo, usi se status aur admin reply check hoga.\nSupport Us live chat ka ticket code nahi hota aur refresh ke baad bhi rehti hai.\nRegistration masla ho to team name/serial ya Player ID likho. Password/code kabhi mat do.",
-      "Support ٹکٹ بھیج کر ٹکٹ کوڈ محفوظ کریں، اسی سے حالت اور ایڈمن جواب چیک ہوگا۔\nSupport Us لائیو چیٹ کا ٹکٹ کوڈ نہیں ہوتا۔ پاس ورڈ/کوڈ کبھی نہ دیں۔");
+      "Ask right here in Support Us live chat and I will answer you myself.\nSupport ticket is on the Support page; I answer in the ticket too.\nWrite team name/serial or Player ID if your issue is about registration. Never share password or code.",
+      "Yahi Support Us live chat mein poochho, main khud yahi jawab dunga, admin ka wait nahi karna.\nSupport ticket Support page par hai, wahan bhi main hi jawab dunga.\nRegistration masla ho to team name/serial ya Player ID likho. Password/code kabhi mat do.",
+      "یہیں Support Us لائیو چیٹ میں پوچھیں، میں خود یہیں جواب دوں گا۔\nSupport ٹکٹ میں بھی میں ہی جواب دوں گا۔ پاس ورڈ/کوڈ کبھی نہ دیں۔");
   }
   if (/(website|web site|link|domain|menu|page.*(nahi|nhi|not|missing)|not opening|error)/.test(t)) {
     return pick(
@@ -443,27 +495,19 @@ async function supportContext(env, settings = {}) {
   } catch(e) {}
   return ctx;
 }
-function supportReplyOk(text, reply, settings = {}) {
+function supportReplyOk(text, reply, settings = {}, history = []) {
   const t=String(text||"").toLowerCase(), r=String(reply||"");
   if (!r || r.split(/\n+/).filter(Boolean).length>4) return false;
   if (/[\u0900-\u097F]/.test(r)) return false;
-  const roman=/\b(kaisay|kaise|kese|karun|karoon|kya|hai|nahi|batao|kahan|kab)\b/.test(t) && !/[\u0600-\u06FF]/.test(text);
+  if (/thank you for your message|our team will (read|reply)|wait for the admin|admin will (check|reply)|save your ticket code/i.test(r)) return false;
+  const roman=supportLang(text, history)==="ru";
   if (roman && /[\u0600-\u06FF]/.test(r)) return false;
   if (/[\u0600-\u06FF]/.test(text) && !/[\u0600-\u06FF]/.test(r)) return false;
-  if (/(admin|approval|approve)/.test(t)) return /Admin Panel/.test(r)&&/(approval|approve|Manage Admins)/i.test(r)&&!/admin password is|password hai/i.test(r);
-  if (/(registration|\bregister\b|team)/.test(t) && !/(registered teams|teams list)/.test(t)) return /Tournament/.test(r)&&/Registration/.test(r)&&/(Register|2P|4P)/.test(r);
-  if (/(registered teams|teams list)/.test(t)) return /Registered Teams/.test(r)&&/(Sign In|sign in|login)/i.test(r);
   if (/(prize|inaam|gems)/.test(t)) {
     if (/\b\d+\s*(gems|rupees|rs|pkr|dollars?|sar|riyal)\b/i.test(r)) return false;
-    if (!(settings["tournament.data"]||{}).prize) return /Prize/.test(r)&&/(announce nahi|not announced|abhi nahi|اعلان نہیں)/i.test(r);
-    return /Prize/.test(r)&&/(Sign In|sign in)/i.test(r);
+    if (!(settings["tournament.data"]||{}).prize) return /Prize/.test(r);
+    return /Prize/.test(r);
   }
-  if (/(schedule|match)/.test(t)) return /Schedule/.test(r);
-  if (/(ranking|rank|win|loss)/.test(t)) return /Ranking/.test(r);
-  if (/(rules|rule)/.test(t)) return /Rules/.test(r);
-  if (/(video|upload)/.test(t)) return /Videos/.test(r)&&/Upload/.test(r)&&/admin/i.test(r);
-  if (/(club code|club id|join club)/.test(t)) return /1644607/.test(r);
-  if (/(sign in|login|create account|google|facebook|forgot)/.test(t)) return /(Sign In|Create Account|Google|Forgot Password)/.test(r);
   return true;
 }
 function supportFactsFor(text) {
@@ -481,41 +525,45 @@ function supportFactsFor(text) {
   const out = [...new Set([...base, ...picked.map((x) => x.f)])];
   return out.join("\n");
 }
-async function aiReply(env, userText, settings = {}) {
+async function aiReply(env, userText, settings = {}, history = []) {
   // Fresh fetch on every Support reply: admin edits to tournament name/details,
   // Club/VIP type and 2P/4P switches are picked up immediately, never cached.
   if (env && env.DB && !settings["tournament.data"] && !settings["support.categories"]) { try { settings = await loadSettings(env); } catch(e) {} }
   const text = String(userText || "").slice(0, 2e3);
-  if (isBlockedTopic(text)) return AI_REFUSAL;
-  const local = smartLocalReply(text, settings);
+  if (isBlockedTopic(text)) return supportRefusal(text, history);
+  const local = smartLocalReply(text, settings, history);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. If the question is not about this website or its club, reply only that Support helps with website information. For club or VIP joining questions, never invent a link. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. If answer is not there, say admin will check on Support ticket. Maximum 4 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + supportFactsFor(text) + ctx;
+  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. If the question is not about this website or its club, reply only that Support helps with website information. For club or VIP joining questions, never invent a link. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. You control Support yourself: always give the full answer yourself right here. Never tell the visitor to wait for an admin, never mention ticket code in live chat, never say our team will reply. If the exact answer is not in the data, ask one clear question in the visitor language and explain the closest helpful step. If visitor says samajh nahi ai / muja smjao / explain, re-explain your previous answer in easier words, step by step, using the conversation history. Maximum 6 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + supportFactsFor(text) + ctx;
+  const histMsgs = (Array.isArray(history) ? history : []).slice(-8).map((h) => ({
+    role: (h.sender === "ai" || h.role === "assistant") ? "assistant" : "user",
+    content: String(h.body || h.content || "").slice(0, 600)
+  })).filter((m) => m.content.trim());
   // 1) OpenAI first (Umair: web Support OpenAI par)
   if (env.OPENAI_API_KEY && String(env.OPENAI_API_KEY).trim()) {
     try {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${String(env.OPENAI_API_KEY).trim()}` },
-        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 160, temperature: 0.1, messages: [{role:"system",content:sys},{role:"user",content:text}] }),
-        signal: AbortSignal.timeout(6e3)
+        body: JSON.stringify({ model: env.OPENAI_MODEL || "gpt-5.4-mini", max_tokens: 700, reasoning_effort: "low", messages: [{role:"system",content:sys}, ...histMsgs, {role:"user",content:text}] }),
+        signal: AbortSignal.timeout(12e3)
       });
       if (res.ok) {
         const data = await res.json();
         const reply = data?.choices?.[0]?.message?.content?.trim();
-        const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900):""; if (clean && supportReplyOk(text,clean,settings)) return clean;
+        const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,6).join("\n").slice(0,1200):""; if (clean && supportReplyOk(text,clean,settings,history)) return clean;
       }
     } catch(e) {}
   }
   // 2) Cloudflare fallback
   if (env.AI) {
     try {
-      const r = await Promise.race([env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys},{role:"user",content:text}], max_tokens:220 }), new Promise((_, rej) => setTimeout(() => rej(new Error("cf_timeout")), 5e3))]);
-      const reply = String((r&&r.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||""))||"").trim();
-      const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,4).join("\n").slice(0,900):""; if (clean && supportReplyOk(text,clean,settings)) return clean;
+      const r = await Promise.race([env.AI.run("@cf/zai-org/glm-4.7-flash", { messages:[{role:"system",content:sys}, ...histMsgs, {role:"user",content:text}], max_tokens:700 }), new Promise((_, rej) => setTimeout(() => rej(new Error("cf_timeout")), 8e3))]);
+      const reply = String((r&&r.response)||(r&&r.result&&r.result.response)||(r&&r.choices&&r.choices[0]&&r.choices[0].message&&(r.choices[0].message.content||r.choices[0].message.reasoning_content||r.choices[0].text||""))||(r&&r.output_text)||"").trim();
+      const clean=reply?reply.split(/\n+/).filter(Boolean).slice(0,6).join("\n").slice(0,1200):""; if (clean && supportReplyOk(text,clean,settings,history)) return clean;
     } catch(e) {}
   }
   // 3) Local specific
-  return local || AI_FALLBACK;
+  return local || supportFallback(text, history);
 }
 
 // worker/src/b2.js
@@ -1156,7 +1204,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-29-layout-v94",
+    app_version: "2026-12-29-layout-v95",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1495,8 +1543,22 @@ async function addAiReply(env, ticketId, userText, settings) {
     const total = await env.DB.prepare(
       "SELECT COUNT(*) AS c FROM ticket_replies WHERE ticket_id = ?1"
     ).bind(ticketId).first();
-    if (count.c >= 10 || total.c >= 20) return null;
-    const reply = await aiReply(env, userText, settings);
+    // v95: conversation history so "muja smjao" re-explains the previous topic.
+    let history = [];
+    try {
+      const trow = await env.DB.prepare("SELECT question FROM support_tickets WHERE id = ?1").bind(ticketId).first();
+      const { results } = await env.DB.prepare(
+        "SELECT sender, body FROM ticket_replies WHERE ticket_id = ?1 ORDER BY created_at ASC"
+      ).bind(ticketId).all();
+      history = [...(trow && trow.question && trow.question !== userText ? [{ sender: "player", body: trow.question }] : []), ...(results || [])];
+      // Drop the just-inserted current message from history (it is the prompt).
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i].sender === "player" && history[i].body === userText) { history.splice(i, 1); break; }
+      }
+      history = history.slice(-8);
+    } catch(e) {}
+    if (count.c >= 10 || total.c >= 20) return supportFallback(userText, history);
+    const reply = await aiReply(env, userText, settings, history);
     await env.DB.prepare(
       "INSERT INTO ticket_replies (id, ticket_id, sender, body, created_at, updated_at) VALUES (?1, ?2, 'ai', ?3, ?4, ?4)"
     ).bind(uuid(), ticketId, reply, nowSec()).run();
@@ -1557,9 +1619,9 @@ async function createTicket(env, request, source) {
     } catch {
     }
   }
-  if (source === "portal") return json({ status: "open", chat_token: code, ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
+  if (source === "portal") return json({ status: "open", chat_token: code, ai_reply: ai || supportFallback(question) }, 201, NO_STORE);
   // v82: Support ticket gets the same immediate AI reply as Support Us live chat.
-  return json({ ticket_code: code, status: "open", ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
+  return json({ ticket_code: code, status: "open", ai_reply: ai || supportFallback(question) }, 201, NO_STORE);
 }
 async function ticketStatus(env, request, url) {
   const s = await loadSettings(env);
@@ -1608,7 +1670,7 @@ async function ticketFollowUp(env, request) {
     "UPDATE support_tickets SET status = 'open', closed_at = NULL, seen_at = NULL, updated_at = ?2 WHERE id = ?1"
   ).bind(t.id, nowSec()).run();
   const ai = await addAiReply(env, t.id, message, s);
-  return json({ ok: true, status: "open", ai_reply: ai || "Thank you for your message. Our team will read it soon." }, 201, NO_STORE);
+  return json({ ok: true, status: "open", ai_reply: ai || supportFallback(question) }, 201, NO_STORE);
 }
 
 async function ensureAiQueue(env){await env.DB.prepare("CREATE TABLE IF NOT EXISTS ai_manager_queue (id TEXT PRIMARY KEY, source TEXT, instruction TEXT, provider TEXT, summary TEXT, action_json TEXT, status TEXT, created_at INTEGER, updated_at INTEGER)").run();}
