@@ -341,8 +341,8 @@ function smartLocalReply(text, settings = {}, history = []) {
       "Koi baat nahi. Short mein ye hai: " + String(prevAi.body || prevAi.content).split("\n")[0] + "\nBatao konsa hissa samajh nahi aya: club join, Registration, video upload, ya Sign In. Main sirf wahi hissa step by step samjha dunga.",
       "کوئی بات نہیں۔ مختصر یہ ہے: " + String(prevAi.body || prevAi.content).split("\n")[0] + "\nبتائیں کون سا حصہ سمجھ نہیں آیا، میں صرف وہی حصہ مرحلہ وار سمجھا دوں گا۔");
     return pick(
-      "No problem, I will explain it here. This website is for the 410 JUTT DON'T CARE Ludo Star club, Club ID 1644607.\nMenus are Home, Videos, Support, Tournament and Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
-      "Koi baat nahi, main yahi samjha deta hoon. Ye website 410 JUTT DON'T CARE Ludo Star club ki hai, Club ID 1644607 hai.\nMenu ye hain: Home, Videos, Support, Tournament aur Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
+      "No problem, I will explain it here. This website is for the 410 JUTT DON'T CARE Ludo Star club, Club ID 1644607.\nMenus are Home, Club, VIP, Tournament, Videos, Support and Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
+      "Koi baat nahi, main yahi samjha deta hoon. Ye website 410 JUTT DON'T CARE Ludo Star club ki hai, Club ID 1644607 hai.\nMenu ye hain: Home, Club, VIP, Tournament, Videos, Support aur Info.\nBatao kis cheez ko samjhaun: club join, Tournament Registration, video upload, ya Sign In?",
       "کوئی بات نہیں، میں یہیں سمجھا دیتا ہوں۔ یہ ویب سائٹ 410 JUTT DON'T CARE Ludo Star کلب کی ہے، Club ID 1644607 ہے۔\nمینو یہ ہیں: Home، Videos، Support، Tournament اور Info۔\nبتائیں کس چیز کو سمجھاؤں؟");
   }
   // Admin approval first (before generic login/support)
@@ -533,7 +533,7 @@ async function aiReply(env, userText, settings = {}, history = []) {
   if (isBlockedTopic(text)) return supportRefusal(text, history);
   const local = smartLocalReply(text, settings, history);
   const ctx = await supportContext(env, settings);
-  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. If the question is not about this website or its club, reply only that Support helps with website information. For club or VIP joining questions, never invent a link. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. You control Support yourself: always give the full answer yourself right here. Never tell the visitor to wait for an admin, never mention ticket code in live chat, never say our team will reply. If the exact answer is not in the data, ask one clear question in the visitor language and explain the closest helpful step. If visitor says samajh nahi ai / muja smjao / explain, re-explain your previous answer in easier words, step by step, using the conversation history. Maximum 6 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Videos, Support, Tournament, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + supportFactsFor(text) + ctx;
+  const sys = "You are Support for 410 JUTT DON'T CARE (410 JUTTDONTCARE) Ludo Star club website https://www.410jdc.com. Answer ONLY from the Support FAQs/knowledge and CURRENT SITE DATA below. If the question is not about this website or its club, reply only that Support helps with website information. For club or VIP joining questions, never invent a link. Do not add any word, step, date, prize, schedule, rule, ranking, link or detail that is not there. You control Support yourself: always give the full answer yourself right here. Never tell the visitor to wait for an admin, never mention ticket code in live chat, never say our team will reply. If the exact answer is not in the data, ask one clear question in the visitor language and explain the closest helpful step. If visitor says samajh nahi ai / muja smjao / explain, re-explain your previous answer in easier words, step by step, using the conversation history. Maximum 6 short lines, one step per line, clear and direct. Keep menu/field names exact English: Home, Club, VIP, Tournament, Videos, Support, Info, Registration, Registered Teams, Schedule, Ranking, Rules, Prize, Sign In, Create Account, Forgot Password, Admin Panel, Manage Admins, Club Name, Club Code, Club Level, Team Name, VIP Group Name, Country, Player 1-4 / Player 1-2, ID Name, Player ID, Register Team, Upload, Follow Us, Announcements, Spotlight.\nLANGUAGE: Reply in visitor language and script only. Roman Urdu question = simple easy Roman Urdu (kholo, pehle, likho, choose karo, dabao, hai, nahi, abhi, optional hai), no fancy/rare words, no Urdu script, no Hindi/Devanagari. Urdu script question = Urdu script reply. English question = English. Other language = same language if possible.\nKEY RULES: Tournament name, details, Club/VIP type and 2P/4P open state come only from CURRENT SITE DATA (fresh admin settings) — if admin edited them, the new values are the truth. Club ID 1644607, welcome popup JOIN CLUB, VIP button hidden until link added. Login only for Registered Teams + Prize; registration guest allowed. 4P/2P fields and open/closed from FAQs + CURRENT SITE DATA. Duplicate Player ID blocked across 2P/4P, same name allowed, duplicate 4P Club Code blocked. Prize value never disclose in Support; not set = not announced yet. Schedule/Ranking/Rules empty = not added/scheduled yet, never invent. Video private review, approved Hidden, admin Show = public. Admin by account approval only, no admin link/password. Roles Owner > Super Admin (yellow badge, Owner level access, can never remove Owner) > Admin (Admin Panel only, no Manage Admins/menu/welcome). Owner or Super Admin approves in Manage Admins, Admin Panel in Profile after approval. Never internal/backend/code/hosting/password/token/personal/admin private data, never ask password/code, never list teams/player IDs to guest, never claim admin approved/resolved/done.\nSupport FAQs/knowledge (internal, do not say FAQ):\n" + supportFactsFor(text) + ctx;
   const histMsgs = (Array.isArray(history) ? history : []).slice(-8).map((h) => ({
     role: (h.sender === "ai" || h.role === "assistant") ? "assistant" : "user",
     content: String(h.body || h.content || "").slice(0, 600)
@@ -812,7 +812,28 @@ var menuOf = (s) => ({
   videos: s["menu.videos"] !== false,
   support: s["menu.support"] !== false,
   tournament: s["menu.tournament"] !== false,
+  club: s["menu.club"] !== false,
+  vip: s["menu.vip"] !== false,
   info: s["menu.info"] !== false
+});
+// v100: Club and VIP pages are completely separate. Club settings use
+// club.* keys only, VIP settings use vip.* keys only; neither page reads
+// the other page's text.
+var pageText = (v, d) => typeof v === "string" && v.trim() ? v : d;
+var clubPageOf = (s) => ({
+  title: pageText(s["club.title"], "Club"),
+  description: pageText(s["club.description"], "410 JUTT DONT CARE — Official Ludo Star Club."),
+  name: pageText(s["club.name"], "410 JUTT DONT CARE"),
+  code: pageText(s["club.code"], pageText(s["site.club_code"], "1644607")),
+  join_instructions: pageText(s["club.join_instructions"], "Use the club code in Ludo Star to find and join the club."),
+  join_link: (typeof s["club.join_link"] === "string" && s["club.join_link"].trim()) ? s["club.join_link"].trim() : "https://ludostar.sng.link/Ee5jt/01ir/r_6007a361c4"
+});
+var vipPageOf = (s) => ({
+  title: pageText(s["vip.title"], "VIP"),
+  description: pageText(s["vip.description"], "Our VIP community plays in a non-undo Messenger group."),
+  benefits: typeof s["vip.benefits"] === "string" ? s["vip.benefits"] : "",
+  join_instructions: typeof s["vip.join_instructions"] === "string" ? s["vip.join_instructions"] : "",
+  join_link: typeof s["vip.join_link"] === "string" ? s["vip.join_link"].trim() : ""
 });
 // v83 owner controls (v90: Owner + Super Admin): Menu On/Off + Welcome Card.
 // Card HTML/CSS live in site_settings (DB), so they edit them in
@@ -1252,6 +1273,8 @@ async function publicBootstrap(env, request) {
       snapchat: s["social.snapchat_on"] === false ? "" : s["social.snapchat"] || "https://www.snapchat.com/add/jdc410official",
       whatsapp: s["social.whatsapp_on"] === true ? s["social.whatsapp"] || "" : ""
     },
+    club_page: menu.club ? clubPageOf(s) : null,
+    vip_page: menu.vip ? vipPageOf(s) : null,
     announcements: anns,
     spotlight: menu.home ? {
       name: s["spotlight.name"] || "",
@@ -1266,7 +1289,7 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-29-layout-v99",
+    app_version: "2026-12-30-layout-v103",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -2398,11 +2421,13 @@ async function adminMenu(env, request, settings, auth) {
   if (denied) return denied;
   const body = await bodyJson(request);
   const before = menuOf(settings);
-  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament, info: body.info !== false };
+  const after = { home: !!body.home, videos: !!body.videos, support: !!body.support, tournament: !!body.tournament, club: body.club !== false, vip: body.vip !== false, info: body.info !== false };
   await setSetting(env, "menu.home", after.home, true);
   await setSetting(env, "menu.videos", after.videos, true);
   await setSetting(env, "menu.support", after.support, true);
   await setSetting(env, "menu.tournament", after.tournament, true);
+  await setSetting(env, "menu.club", after.club, true);
+  await setSetting(env, "menu.vip", after.vip, true);
   await setSetting(env, "menu.info", after.info, true);
   await bumpSettingsVersion(env, settings);
   await activity(env, "menu_toggled", "menu", null, JSON.stringify(before), JSON.stringify(after));
@@ -2411,7 +2436,18 @@ async function adminMenu(env, request, settings, auth) {
 var STRING_SETTINGS = {
   "site.title": 80,
   "site.tagline": 120,
-  "site.club_code": 30
+  "site.club_code": 30,
+  "club.title": 80,
+  "club.description": 1000,
+  "club.name": 80,
+  "club.code": 30,
+  "club.join_instructions": 1000,
+  "club.join_link": 500,
+  "vip.title": 80,
+  "vip.description": 1000,
+  "vip.benefits": 2000,
+  "vip.join_instructions": 1000,
+  "vip.join_link": 500
 };
 async function adminSettingsGet(env, settings) {
   const caps = capsOf(settings);
@@ -2420,6 +2456,17 @@ async function adminSettingsGet(env, settings) {
       "site.title": settings["site.title"] || "",
       "site.tagline": settings["site.tagline"] || "",
       "site.club_code": settings["site.club_code"] || "",
+      "club.title": clubPageOf(settings).title,
+      "club.description": clubPageOf(settings).description,
+      "club.name": clubPageOf(settings).name,
+      "club.code": clubPageOf(settings).code,
+      "club.join_instructions": clubPageOf(settings).join_instructions,
+      "club.join_link": clubPageOf(settings).join_link,
+      "vip.title": vipPageOf(settings).title,
+      "vip.description": vipPageOf(settings).description,
+      "vip.benefits": vipPageOf(settings).benefits,
+      "vip.join_instructions": vipPageOf(settings).join_instructions,
+      "vip.join_link": vipPageOf(settings).join_link,
       "social.facebook": settings["social.facebook"] || "",
       "social.instagram": settings["social.instagram"] || "",
       "social.snapchat": settings["social.snapchat"] || "",
@@ -2444,6 +2491,7 @@ async function adminSettingsPut(env, request, settings) {
   for (const [key, value] of Object.entries(updates)) {
     if (key in STRING_SETTINGS) {
       if (typeof value !== "string" || value.length > STRING_SETTINGS[key]) return err(400, "invalid_setting", `Invalid value for ${key}.`);
+      if ((key === "club.join_link" || key === "vip.join_link") && value.trim() && !/^https:\/\/[^\s]+$/i.test(value.trim())) return err(400, "invalid_setting", "Join link must be a valid https URL, or empty to hide the button.");
     } else if (key.startsWith("social.")) {
       const network = key.slice(7);
       if (network.endsWith("_on")) {
