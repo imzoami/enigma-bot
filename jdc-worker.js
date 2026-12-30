@@ -822,7 +822,7 @@ var menuOf = (s) => ({
 var pageText = (v, d) => typeof v === "string" && v.trim() ? v : d;
 var clubPageOf = (s) => ({
   title: pageText(s["club.title"], "Club"),
-  description: pageText(s["club.description"], "410 JUTT DONT CARE — Official Ludo Star Club."),
+  description: pageText(s["club.description"], "410 JUTT DON'T CARE is our official Ludo Star club. Clubs in Ludo Star let players join a community to chat, send voice notes, play together and make new friends. To join, open Ludo Star, go to the Club lobby, tap Join and enter Club ID 1644607 — or tap the Join Club button below."),
   name: pageText(s["club.name"], "410 JUTT DONT CARE"),
   code: pageText(s["club.code"], pageText(s["site.club_code"], "1644607")),
   join_instructions: pageText(s["club.join_instructions"], "Use the club code in Ludo Star to find and join the club."),
@@ -830,7 +830,7 @@ var clubPageOf = (s) => ({
 });
 var vipPageOf = (s) => ({
   title: pageText(s["vip.title"], "VIP"),
-  description: pageText(s["vip.description"], "Our VIP community plays in a non-undo Messenger group."),
+  description: pageText(s["vip.description"], "410 NON UNDO VIP is our exclusive Messenger group where non-undo games are played. In non-undo play, once a move is made it cannot be taken back — every move counts. Play happens inside the Messenger group, so join the group to take part."),
   benefits: typeof s["vip.benefits"] === "string" ? s["vip.benefits"] : "",
   join_instructions: typeof s["vip.join_instructions"] === "string" ? s["vip.join_instructions"] : "",
   join_link: typeof s["vip.join_link"] === "string" ? s["vip.join_link"].trim() : ""
@@ -941,7 +941,7 @@ async function recordLoginLog(env, request, username, result, method) {
       "INSERT INTO login_logs (id, username, result, method, city, country, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
     ).bind(uuid(), cleanStr(username, 80) || "Unknown",
       result === "success" ? "success" : "failed",
-      ["password", "google", "facebook"].includes(method) ? method : "password",
+      ["password", "google", "facebook", "password_lock", "password_code"].includes(method) ? method : "password",
       cleanStr(cf.city, 80) || "Unknown",
       cleanStr(cf.country, 80) || "Unknown", now).run();
     // Retention: drop logs older than 90 days and keep at most the
@@ -965,10 +965,13 @@ function clientIp(request) {
   return request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
 }
 var ipScope = (env, request) => hmacHex(env.IP_HASH_SALT || "", clientIp(request));
+// Local-only bypass: TURNSTILE_DISABLED=1 with no secret (never set in
+// production; with a secret present the captcha always runs).
+var turnstileBypassed = (env) => env.TURNSTILE_DISABLED === "1" && !env.TURNSTILE_SECRET;
 async function verifyTurnstile(env, request, token, action) {
-  if (env.TURNSTILE_DISABLED === "1" && !env.TURNSTILE_SECRET) return { ok: true };
+  if (turnstileBypassed(env)) return { ok: true };
   if (!env.TURNSTILE_SECRET) return { ok: false, reason: "Verification is not set up on this site yet. Please contact the admin." };
-  if (!token) return { ok: false, reason: "Please complete the verification first, then upload again." };
+  if (!token) return { ok: false, reason: action === "upload" ? "Please complete the verification first, then upload again." : "Please complete the verification first, then try again." };
   const form = new FormData();
   form.append("secret", String(env.TURNSTILE_SECRET).trim());
   form.append("response", token);
@@ -986,9 +989,9 @@ async function verifyTurnstile(env, request, token, action) {
     await activity(env, "turnstile_failed", "route", action || "", null, null, `codes=${codes || "none"} hostname=${data.hostname || ""}`);
   } catch {
   }
-  if (codes.includes("timeout-or-duplicate")) return { ok: false, reason: "Verification expired. Please complete it again and upload." };
+  if (codes.includes("timeout-or-duplicate")) return { ok: false, reason: action === "upload" ? "Verification expired. Please complete it again and upload." : "Verification expired. Please complete it again and try again." };
   if (codes.includes("invalid-input-secret") || codes.includes("missing-input-secret")) return { ok: false, reason: "Verification is not set up correctly on this site. Please contact the admin." };
-  if (codes.includes("invalid-input-response") || codes.includes("missing-input-response")) return { ok: false, reason: "Verification was not accepted. Please refresh the page, complete verification, and upload again." };
+  if (codes.includes("invalid-input-response") || codes.includes("missing-input-response")) return { ok: false, reason: action === "upload" ? "Verification was not accepted. Please refresh the page, complete verification, and upload again." : "Verification was not accepted. Please complete the verification again and try again." };
   return { ok: false, reason: `Verification failed (${codes || "unknown"}). Please refresh the page and try again.` };
 }
 var uploadSessionKey = (env) => sessionSecretOk(env) ? env.SESSION_SECRET : (typeof env.TICKET_PEPPER === "string" && env.TICKET_PEPPER.length >= 32 ? env.TICKET_PEPPER : null);
@@ -1106,17 +1109,53 @@ var canManageAdmins = (user) => isOwnerUser(user) || isSuperAdminUser(user);
 var isAdminUser = (user) => canManageAdmins(user) || Number(user && user.is_admin) === 1;
 var roleOf = (user) => isOwnerUser(user) ? "owner" : isSuperAdminUser(user) ? "super_admin"
   : Number(user && user.is_admin) === 1 ? "admin" : "user";
+// v105 Discord-like staff display name style: allowlists only, never raw CSS.
+var STAFF_NAME_COLORS = ["gold", "white", "red", "blue", "green", "purple", "pink", "cyan"];
+var STAFF_NAME_FONTS = ["normal", "royal", "bold", "round", "mono", "script"];
+function staffNameStyleOf(user) {
+  let raw = {};
+  try { raw = JSON.parse((user && user.name_style_json) || "{}") || {}; } catch { raw = {}; }
+  const size = Math.round(Number(raw.size));
+  return {
+    color: STAFF_NAME_COLORS.includes(raw.color) ? raw.color : "gold",
+    font: STAFF_NAME_FONTS.includes(raw.font) ? raw.font : "normal",
+    size: Number.isFinite(size) ? Math.min(36, Math.max(16, size)) : 20,
+    bold: raw.bold !== false, italic: raw.italic === true,
+    glow: raw.glow === true, gradient: raw.gradient === true
+  };
+}
+var staffDisplayNameOf = (user) => String((user && user.display_name) || (user && user.username) || "Player").slice(0, 30);
 function publicUser(user) {
   if (!user) return null;
-  return { username: user.username, email: user.email || null, photo: user.photo_data || user.photo || null,
+  return { username: user.username, display_name: staffDisplayNameOf(user), name_style: staffNameStyleOf(user),
+    email: user.email || null, photo: user.photo_data || user.photo || null,
     is_admin: isAdminUser(user), is_owner: isOwnerUser(user), is_super_admin: isSuperAdminUser(user),
     role: roleOf(user) };
+}
+async function userStaffName(env, request) {
+  const user = await currentUser(env, request);
+  if (!user) return loginNeeded();
+  if (!isAdminUser(user)) return err(403, "staff_only", "Only staff can edit a staff display name.");
+  const body = await bodyJson(request);
+  const displayName = cleanStr(body.display_name, 30);
+  if (!displayName || displayName.length > 30) return err(400, "invalid_display_name", "Display name must be 1-30 characters.");
+  const style = staffNameStyleOf({ name_style_json: JSON.stringify(body.name_style || {}) });
+  // Reject (not silently coerce) values outside the allowlists/ranges.
+  const raw = body.name_style || {};
+  if (raw.color !== undefined && !STAFF_NAME_COLORS.includes(raw.color)) return err(400, "invalid_name_style", "Choose a name colour from the list.");
+  if (raw.font !== undefined && !STAFF_NAME_FONTS.includes(raw.font)) return err(400, "invalid_name_style", "Choose a font style from the list.");
+  if (raw.size !== undefined && (!Number.isInteger(raw.size) || raw.size < 16 || raw.size > 36)) return err(400, "invalid_name_style", "Name size must be between 16 and 36.");
+  for (const k of ["bold", "italic", "glow", "gradient"]) if (raw[k] !== undefined && typeof raw[k] !== "boolean") return err(400, "invalid_name_style", "Name style options must be on or off.");
+  await env.DB.prepare("UPDATE users SET display_name = ?2, name_style_json = ?3, updated_at = ?4 WHERE id = ?1")
+    .bind(user.id, displayName, JSON.stringify(style), nowSec()).run();
+  await activity(env, "staff_name_updated", "user", user.id, null, null, { username: user.username });
+  return json({ ok: true, display_name: displayName, name_style: style }, 200, NO_STORE);
 }
 async function currentUser(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return null;
-  const user = await env.DB.prepare("SELECT id, username, email, is_admin, is_super_admin, session_version FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, display_name, name_style_json, is_admin, is_super_admin, session_version FROM users WHERE id = ?1").bind(data.uid).first();
   return user && user.session_version === data.ver ? user : null;
 }
 var loginNeeded = () => err(401, "not_logged_in", "Please log in first.");
@@ -1289,14 +1328,15 @@ async function publicBootstrap(env, request) {
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-30-layout-v103",
+    app_version: "2026-12-30-layout-v108",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
   if (request.headers.get("if-none-match") === etag) {
     return new Response(null, { status: 304, headers: { etag, "cache-control": "no-cache" } });
   }
-  return json(payload, 200, { "cache-control": "no-cache", etag });
+  const bootRes = json(payload, 200, { "cache-control": "no-cache", etag });
+  return deviceIdOf(request) ? bootRes : withDeviceCookie(bootRes, newDeviceId());
 }
 async function publicVideos(env, url) {
   const s = await loadSettings(env);
@@ -1800,16 +1840,18 @@ function requireSuperAdmin(auth) {
 // Admin with photo + name + role only. Email/id/private fields are never
 // selected into the response. NO_STORE + fresh DB read, so a role change
 // shows in the list immediately. Manage Admins stays private Owner/Super.
-async function publicStaff(env) {
+async function publicStaff(env, request) {
   await ensureUsersTable(env);
   const { results } = await env.DB.prepare(
-    "SELECT username, email, photo_data, is_admin, is_super_admin FROM users WHERE is_admin = 1 OR is_super_admin = 1 OR lower(trim(coalesce(email,''))) = ?1 LIMIT 500"
+    "SELECT id, username, email, display_name, name_style_json, photo_data, is_admin, is_super_admin FROM users WHERE is_admin = 1 OR is_super_admin = 1 OR lower(trim(coalesce(email,''))) = ?1 LIMIT 500"
   ).bind(OWNER_EMAIL).all();
+  const me = request ? await currentUser(env, request) : null;
   const rank = (u) => isOwnerUser(u) ? 0 : isSuperAdminUser(u) ? 1 : 2;
   const staff = results
     .filter((u) => isAdminUser(u))
     .sort((a, b) => rank(a) - rank(b) || String(a.username || "").localeCompare(String(b.username || "")))
-    .map((u) => ({ username: u.username, photo: u.photo_data || null,
+    .map((u) => ({ username: u.username, display_name: staffDisplayNameOf(u), name_style: staffNameStyleOf(u),
+      is_self: !!(me && me.id === u.id && isAdminUser(me)), photo: u.photo_data || null,
       is_admin: true, is_owner: isOwnerUser(u), is_super_admin: isSuperAdminUser(u),
       role: roleOf(u) }));
   return json({ staff }, 200, NO_STORE);
@@ -2023,6 +2065,8 @@ async function ensureUsersTable(env) {
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0").run(); } catch {}
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_by TEXT").run(); } catch {}
   try { await env.DB.prepare("ALTER TABLE users ADD COLUMN admin_approved_at INTEGER").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN display_name TEXT").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE users ADD COLUMN name_style_json TEXT").run(); } catch {}
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS password_reset_codes (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
     expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -2045,6 +2089,10 @@ async function userRegister(env, request) {
   if (passwordTooLong(password) || passwordTooLong(confirm)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
+  // v108: Cloudflare Turnstile captcha BEFORE any pending account is
+  // created or any email code is sent. No captcha pass = no email.
+  const regCaptcha = await verifyTurnstile(env, request, body.turnstile_token, "register");
+  if (!regCaptcha.ok) return err(403, "turnstile_failed", regCaptcha.reason);
   const scope = await ipScope(env, request);
   if (!await reserveCounter(env, utcDay(), "user_register", scope, 10)) {
     return err(429, "rate_limited", "Too many attempts. Please try again later.");
@@ -2060,41 +2108,215 @@ async function userRegister(env, request) {
   if (!await sendResetEmail(env, email, code, "register")) return err(503, "email_failed", "We could not send the verification email. Please try again later.");
   return json({ ok: true, needs_code: true, message: "We sent a 6-digit code to your email. Enter it to finish registration." }, 200, NO_STORE);
 }
+
+// v107: progressive login protection (Velly rule): 5 failed password
+// tries -> wait 1 minute, 5 more failed -> wait 10 minutes, after that
+// an emailed 6-digit code is required before login completes. The bucket
+// is per DEVICE (secure HttpOnly device cookie, random ID hashed
+// server-side), not per account: an attacker locking their own device
+// does not lock the owner out on another device. With no device cookie
+// the bucket falls back to the IP. Honest limit: someone who clears
+// cookies and gets a fresh device ID starts a fresh device bucket; the
+// 20/hour per-IP cap and the email-code stage still slow them down.
+// It also applies to unknown usernames so lock messages do not reveal
+// whether an account exists. A successful login (normal or with code)
+// clears that device's streak.
+
+var DEVICE_COOKIE_RE = /^[A-Za-z0-9_-]{32,64}$/;
+function deviceIdOf(request) {
+  const id = parseCookies(request).jdc_device || "";
+  return DEVICE_COOKIE_RE.test(id) ? id : null;
+}
+function newDeviceId() {
+  return [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+var deviceCookie = (id) => `jdc_device=${id}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${365 * 86400}`;
+function withDeviceCookie(res, id) {
+  const out = new Response(res.body, res);
+  out.headers.append("set-cookie", deviceCookie(id));
+  return out;
+}
+async function loginGuardScope(env, request) {
+  const id = deviceIdOf(request);
+  return id ? await sha256Hex("login-device:" + id) : await sha256Hex("login-ip:" + await ipScope(env, request));
+}
+async function ensureLoginGuard(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_guard (
+    scope TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0,
+    stage INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+    code_hash TEXT, code_expires_at INTEGER NOT NULL DEFAULT 0,
+    code_attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+    pending_user_id TEXT)`).run();
+  try { await env.DB.prepare("ALTER TABLE login_guard ADD COLUMN pending_user_id TEXT").run(); } catch {}
+}
+async function loginGuardRow(env, scope) {
+  await ensureLoginGuard(env);
+  return await env.DB.prepare("SELECT * FROM login_guard WHERE scope = ?1").bind(scope).first();
+}
+async function saveLoginGuard(env, scope, g) {
+  await ensureLoginGuard(env);
+  await env.DB.prepare(`INSERT INTO login_guard (scope, fails, stage, locked_until, code_hash, code_expires_at, code_attempts, updated_at, pending_user_id)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT(scope) DO UPDATE SET fails = ?2, stage = ?3, locked_until = ?4,
+      code_hash = ?5, code_expires_at = ?6, code_attempts = ?7, updated_at = ?8, pending_user_id = ?9`)
+    .bind(scope, g.fails, g.stage, g.locked_until, g.code_hash || null, g.code_expires_at || 0, g.code_attempts || 0, nowSec(), g.pending_user_id || null).run();
+}
+async function clearLoginGuard(env, scope) {
+  try {
+    await ensureLoginGuard(env);
+    await env.DB.prepare("DELETE FROM login_guard WHERE scope = ?1").bind(scope).run();
+  } catch {}
+}
+function loginLockResponse(waitSeconds) {
+  const wait = Math.max(1, Math.ceil(waitSeconds));
+  const label = wait >= 60 ? `${Math.ceil(wait / 60)} minute${Math.ceil(wait / 60) === 1 ? "" : "s"} (${wait} seconds)` : `${wait} second${wait === 1 ? "" : "s"}`;
+  return json({ error: { code: "login_locked", message: `Too many incorrect attempts. Please wait ${label} and try again.` }, wait_seconds: wait, retry_after_seconds: wait }, 429, NO_STORE);
+}
+
+// v108: email-code gate shared by password / Google / Facebook login.
+// Required (a) after the device bucket 10-minute stage for any user, and
+// (b) on EVERY login for Owner and Super Admin only (Velly rule) -
+// Admin and normal users keep the normal bucket flow with no code.
+// Order: correct password / verified Google -> Cloudflare Turnstile
+// captcha -> only then the 6-digit email code is sent -> code -> session.
+// No captcha pass = no email sent. Email unavailable = fail closed,
+// Forgot Password is the way back. Returns { response } when the login
+// must stop here, or { ok: true } when the code verified.
+async function loginCodeGate(env, request, user, guardScope, guard, body, logMethod) {
+  const now = nowSec();
+  const hourWindow = utcDay() + ":" + Math.floor(now / 3600);
+  const g = guard
+    ? { ...guard, stage: guard.stage >= 2 ? 3 : (guard.stage || 0), locked_until: 0 }
+    : { fails: 0, stage: 0, locked_until: 0, code_hash: null, code_expires_at: 0, code_attempts: 0, pending_user_id: null };
+  const loginCode = cleanStr(body.code, 6);
+  if (loginCode) {
+    const codeHash = await hmacHex(env.SESSION_SECRET, "login-code:" + user.id + ":" + loginCode);
+    const codeOk = g.pending_user_id === user.id && g.code_hash && g.code_expires_at >= now
+      && (g.code_attempts || 0) < 5 && timingSafeEqual(codeHash, g.code_hash);
+    if (!codeOk) {
+      g.code_attempts = (g.code_attempts || 0) + 1;
+      if (g.code_attempts >= 5) { g.code_hash = null; g.code_expires_at = 0; g.code_attempts = 0; g.pending_user_id = null; }
+      await saveLoginGuard(env, guardScope, g);
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(401, "invalid_login_code", "This code is invalid or expired. Please sign in again to get a new code.") };
+    }
+    return { ok: true };
+  }
+  const codeWaiting = g.pending_user_id === user.id && g.code_hash && g.code_expires_at >= now && (g.code_attempts || 0) < 5;
+  if (!codeWaiting && !body.turnstile_token && !turnstileBypassed(env)) {
+    await saveLoginGuard(env, guardScope, g);
+    await recordLoginLog(env, request, user.username, "failed", logMethod);
+    return { response: json({ needs_login_captcha: true, message: "For your security, please complete the verification. Then we will send a 6-digit code to your email." }, 200, NO_STORE) };
+  }
+  if (!codeWaiting) {
+    const captcha = await verifyTurnstile(env, request, body.turnstile_token, "login-code");
+    if (!captcha.ok) {
+      await saveLoginGuard(env, guardScope, g);
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(403, "turnstile_failed", captcha.reason) };
+    }
+    if (!user.email) {
+      await saveLoginGuard(env, guardScope, g);
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(503, "email_failed", "For your security, a code must be sent to your email, but no email is saved on this account. Please use Forgot Password or contact the admin.") };
+    }
+    const codeLimit = canManageAdmins(user) ? 10 : 3;
+    if (!await reserveCounter(env, hourWindow, "user_login_code", guardScope, codeLimit)) {
+      await saveLoginGuard(env, guardScope, g);
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(429, "rate_limited", "Too many code requests. Please try again later or use Forgot Password.") };
+    }
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, "0");
+    if (!await sendResetEmail(env, user.email, code, "login")) {
+      await saveLoginGuard(env, guardScope, g);
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(503, "email_failed", "For your security, we tried to send a code to your email but it could not be sent. Please try again later or use Forgot Password.") };
+    }
+    g.code_hash = await hmacHex(env.SESSION_SECRET, "login-code:" + user.id + ":" + code);
+    g.code_expires_at = now + 600;
+    g.code_attempts = 0;
+    g.pending_user_id = user.id;
+  }
+  await saveLoginGuard(env, guardScope, g);
+  await recordLoginLog(env, request, user.username, "failed", logMethod);
+  return { response: json({ needs_login_code: true, message: "For your security, we sent a 6-digit code to your email. Enter it to finish signing in." }, 200, NO_STORE) };
+}
 async function userLogin(env, request) {
   if (!sessionSecretOk(env)) return authUnavailable();
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const username = cleanStr(body.username, 24);
   const password = typeof body.password === "string" ? body.password : "";
+  const loginCode = cleanStr(body.code, 6);
+  const incomingDevice = deviceIdOf(request);
+  const newDevice = incomingDevice ? null : newDeviceId();
+  const done = (res) => newDevice ? withDeviceCookie(res, newDevice) : res;
   if (passwordTooLong(password)) {
     await recordLoginLog(env, request, username, "failed", "password");
-    return passwordTooLongErr();
+    return done(passwordTooLongErr());
   }
   const scope = await ipScope(env, request);
   const hourWindow = utcDay() + ":" + Math.floor(nowSec() / 3600);
   if (!await reserveCounter(env, hourWindow, "user_login", scope, 20)) {
     await recordLoginLog(env, request, username, "failed", "password");
-    return err(429, "rate_limited", "Too many login attempts. Please try again later.");
+    return done(err(429, "rate_limited", "Too many login attempts. Please try again later."));
   }
-  // v98: per-account failed-login cap (10/hour, hashed username scope)
-  // on top of the per-IP cap, so rotating IPs cannot guess one account
-  // forever. Only failures count; a correct login is blocked only if
-  // 10 failures already happened this hour (documented tradeoff).
-  const accountScope = await sha256Hex("login:" + username.toLowerCase());
-  if (await counterValue(env, hourWindow, "user_login_failed", accountScope) >= 10) {
-    await recordLoginLog(env, request, username, "failed", "password");
-    return err(429, "rate_limited", "Too many login attempts. Please try again later.");
+  // v107 progressive guard: per-device bucket (hashed device cookie),
+  // IP bucket fallback when the device cookie is missing/invalid.
+  const guardScope = incomingDevice
+    ? await sha256Hex("login-device:" + incomingDevice)
+    : await sha256Hex("login-ip:" + scope);
+  const now = nowSec();
+  let guard = await loginGuardRow(env, guardScope);
+  if (guard && guard.locked_until > now) {
+    // Correct password also waits during the lock.
+    await recordLoginLog(env, request, username, "failed", "password_lock");
+    return done(loginLockResponse(guard.locked_until - now));
+  }
+  // The 10-minute lock has passed: from here the code stage applies,
+  // whether this try has the right password or not.
+  if (guard && guard.stage === 2) {
+    guard = { ...guard, stage: 3, locked_until: 0 };
+    await saveLoginGuard(env, guardScope, guard);
   }
   const user = await env.DB.prepare("SELECT * FROM users WHERE lower(username) = lower(?1)").bind(username).first();
   const passwordOk = await verifyUserPassword(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
   if (!user || !passwordOk) {
-    await reserveCounter(env, hourWindow, "user_login_failed", accountScope, 10);
-    await recordLoginLog(env, request, user ? user.username : username, "failed", "password");
-    return err(401, "invalid_login", "Username or password is incorrect.");
+    const g = guard || { fails: 0, stage: 0, locked_until: 0, code_hash: null, code_expires_at: 0, code_attempts: 0 };
+    g.fails = (g.fails || 0) + 1;
+    g.locked_until = 0;
+    let lockSeconds = 0;
+    if (g.stage >= 3) {
+      // Code stage: 5 more wrong passwords lock for 10 minutes again,
+      // then the code is still required. No way around the code.
+      if (g.fails >= 15) { g.fails = 10; lockSeconds = 600; }
+    } else if (g.fails >= 10) {
+      g.stage = 2; lockSeconds = 600;
+    } else if (g.fails >= 5 && g.stage < 1) {
+      g.stage = 1; lockSeconds = 60;
+    } else if (g.fails >= 5 && g.stage === 1 && g.fails >= 10) {
+      g.stage = 2; lockSeconds = 600;
+    }
+    if (lockSeconds) g.locked_until = now + lockSeconds;
+    await saveLoginGuard(env, guardScope, g);
+    await recordLoginLog(env, request, user ? user.username : username, "failed", lockSeconds ? "password_lock" : "password");
+    if (lockSeconds) return done(loginLockResponse(lockSeconds));
+    return done(err(401, "invalid_login", "Username or password is incorrect."));
   }
+  // Password is correct. Email code required after the device bucket
+  // 10-minute stage (any user) and on EVERY Owner/Super Admin login.
+  if ((guard && guard.stage >= 2) || canManageAdmins(user)) {
+    const gate = await loginCodeGate(env, request, user, guardScope, guard, body, "password_code");
+    if (gate.response) return done(gate.response);
+    await clearLoginGuard(env, guardScope);
+    const codeToken = await makeUserSession(env, user);
+    await recordLoginLog(env, request, user.username, "success", "password_code");
+    return done(json({ ...publicUser(user) }, 200, { ...NO_STORE, "set-cookie": userCookie(codeToken) }));
+  }
+  await clearLoginGuard(env, guardScope);
   const token = await makeUserSession(env, user);
   await recordLoginLog(env, request, user.username, "success", "password");
-  return json({ ...publicUser(user) }, 200, { ...NO_STORE, "set-cookie": userCookie(token) });
+  return done(json({ ...publicUser(user) }, 200, { ...NO_STORE, "set-cookie": userCookie(token) }));
 }
 
 function b64urlBytes(x){x=x.replace(/-/g,"+").replace(/_/g,"/");while(x.length%4)x+="=";return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
@@ -2132,9 +2354,16 @@ async function userGoogleLogin(env,request){
    user={id:uuid(),username,email,photo_data:claims.picture||null,session_version:1};isNew=true;
    await env.DB.prepare("INSERT INTO users (id,username,email,google_sub,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1,?6,?6)").bind(user.id,username,email,claims.sub,await hashUserPassword(uuid()+uuid()),nowSec()).run();
  }
+ const googleUser={...user,email:user.email||email};
+ if(canManageAdmins(googleUser)){
+   const guardScope=await loginGuardScope(env,request);
+   const gate=await loginCodeGate(env,request,googleUser,guardScope,await loginGuardRow(env,guardScope),body,"password_code");
+   if(gate.response)return gate.response;
+   await clearLoginGuard(env,guardScope);
+ }
  const token=await makeUserSession(env,user);
  await recordLoginLog(env,request,user.username,"success","google");
- return json({...publicUser({...user,email:user.email||email}),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
+ return json({...publicUser(googleUser),is_new:isNew},200,{...NO_STORE,"set-cookie":userCookie(token)});
 }
 
 async function userFacebookLogin(env,request){
@@ -2163,6 +2392,13 @@ async function userFacebookLogin(env,request){
    for(let i=0;await env.DB.prepare("SELECT id FROM users WHERE lower(username)=lower(?1)").bind(username).first();i++)username=(base.slice(0,18)+String(i+1)).slice(0,24);
    user={id:uuid(),username,email,photo_data:picture,session_version:1};isNew=true;
    await env.DB.prepare("INSERT INTO users (id,username,email,facebook_id,photo_data,password_hash,session_version,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)").bind(user.id,username,email,String(me.id),picture,await hashUserPassword(uuid()+uuid()),nowSec()).run();
+ }
+ const fbUser={...user,email:user.email||email};
+ if(canManageAdmins(fbUser)){
+   const guardScope=await loginGuardScope(env,request);
+   const gate=await loginCodeGate(env,request,fbUser,guardScope,await loginGuardRow(env,guardScope),body,"password_code");
+   if(gate.response)return gate.response;
+   await clearLoginGuard(env,guardScope);
  }
  const session=await makeUserSession(env,user);
  await recordLoginLog(env,request,user.username,"success","facebook");
@@ -2233,8 +2469,8 @@ async function sendResetEmail(env, email, code, kind = "reset") {
       body: JSON.stringify({
         sender: { email: env.EMAIL_FROM, name: "410 JUTTDONTCARE" },
         to: [{ email }],
-        subject: kind === "register" ? "Your registration verification code" : "Your password reset code",
-        textContent: kind === "register" ? `Welcome to 410 JUTTDONTCARE. Your registration verification code is ${code}. Enter it to finish creating your account. It expires in 10 minutes.` : `Your 410 JUTTDONTCARE password reset code is ${code}. Enter it to set a new password. It expires in 10 minutes. If you did not request this, ignore this email.`
+        subject: kind === "register" ? "Your registration verification code" : kind === "login" ? "Your sign-in verification code" : "Your password reset code",
+        textContent: kind === "register" ? `Welcome to 410 JUTTDONTCARE. Your registration verification code is ${code}. Enter it to finish creating your account. It expires in 10 minutes.` : kind === "login" ? `Your 410 JUTTDONTCARE sign-in verification code is ${code}. Enter it to finish signing in. It expires in 10 minutes. If you did not try to sign in, change your password.` : `Your 410 JUTTDONTCARE password reset code is ${code}. Enter it to set a new password. It expires in 10 minutes. If you did not request this, ignore this email.`
       })
     });
     return r.ok;
@@ -2247,6 +2483,10 @@ async function userForgotPassword(env, request) {
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const email = cleanStr(body.email, 120).toLowerCase();
+  // v108: Cloudflare Turnstile captcha BEFORE any reset code email is
+  // sent (checked before the account lookup, so it reveals nothing).
+  const forgotCaptcha = await verifyTurnstile(env, request, body.turnstile_token, "forgot-password");
+  if (!forgotCaptcha.ok) return err(403, "turnstile_failed", forgotCaptcha.reason);
   const scope = await ipScope(env, request);
   if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_forgot", scope, 5)) {
     return err(429, "rate_limited", "Too many reset requests. Please try again later.");
@@ -2286,6 +2526,7 @@ async function userResetWithCode(env, request) {
   }
   await env.DB.prepare("UPDATE password_reset_codes SET used = 1 WHERE id = ?1").bind(row.id).run();
   await env.DB.prepare("UPDATE users SET password_hash = ?2, session_version = session_version + 1, updated_at = ?3 WHERE id = ?1").bind(user.id, await hashUserPassword(password), nowSec()).run();
+  await clearLoginGuard(env, await loginGuardScope(env, request));
   return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
 }
 async function userVerifyRegistration(env, request) {
@@ -2449,8 +2690,15 @@ var STRING_SETTINGS = {
   "vip.join_instructions": 1000,
   "vip.join_link": 500
 };
-async function adminSettingsGet(env, settings) {
+async function adminSettingsGet(env, settings, auth) {
   const caps = capsOf(settings);
+  if (!canManageAdmins(auth && auth.user)) {
+    // v105: normal Admin gets tournament settings only.
+    return json({ settings: { "tournament.data": settings["tournament.data"] || null,
+      "reg_4p_enabled": settings["reg_4p_enabled"] !== false,
+      "reg_2p_enabled": settings["reg_2p_enabled"] !== false,
+      menu: menuOf(settings), caps: {} } }, 200, NO_STORE);
+  }
   return json({
     settings: {
       "site.title": settings["site.title"] || "",
@@ -2484,9 +2732,13 @@ async function adminSettingsGet(env, settings) {
     }
   }, 200, NO_STORE);
 }
-async function adminSettingsPut(env, request, settings) {
+async function adminSettingsPut(env, request, settings, auth) {
   const body = await bodyJson(request);
   const updates = body.settings || {};
+  if (!canManageAdmins(auth && auth.user)) {
+    const allowed = ["tournament.data", "reg_4p_enabled", "reg_2p_enabled"];
+    if (Object.keys(updates).some((k) => !allowed.includes(k))) return requireSuperAdmin(auth);
+  }
   const caps = capsOf(settings);
   for (const [key, value] of Object.entries(updates)) {
     if (key in STRING_SETTINGS) {
@@ -2981,7 +3233,7 @@ async function handleRequest(request, env) {
       if (path === "/api/public/menu" && method === "GET") return await publicMenu(env);
       if (path === "/api/public/welcome" && method === "GET") return await publicWelcome(env);
       if (path === "/api/public/videos" && method === "GET") return await publicVideos(env, url);
-      if (path === "/api/public/staff" && method === "GET") return await publicStaff(env);
+      if (path === "/api/public/staff" && method === "GET") return await publicStaff(env, request);
       let m = /^\/api\/public\/videos\/([\w-]+)$/.exec(path);
       if (m && method === "GET") return await publicVideo(env, m[1]);
       if (path === "/api/uploads/start" && method === "POST") return await uploadStart(env, request);
@@ -3004,6 +3256,7 @@ async function handleRequest(request, env) {
       if (path === "/api/user/verify-registration" && method === "POST") return await userVerifyRegistration(env, request);
       if (path === "/api/user/forgot-password" && method === "POST") return await userForgotPassword(env, request);
       if (path === "/api/user/reset-with-code" && method === "POST") return await userResetWithCode(env, request);
+      if (path === "/api/user/staff-name" && method === "POST") return await userStaffName(env, request);
       if (path === "/api/user/photo" && (method === "POST" || method === "DELETE")) return await userPhoto(env, request);
       if (path === "/api/user/logout" && method === "POST") return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
       if (path === "/api/tournament/mine" && method === "GET") return await myTeam(env, request);
@@ -3065,11 +3318,15 @@ async function handleRequest(request, env) {
         if (path === "/api/admin/menu" && method === "PUT") return await adminMenu(env, request, s, auth);
         if (path === "/api/admin/welcome" && method === "GET") return await adminWelcomeGet(env, s, auth);
         if (path === "/api/admin/welcome" && method === "PUT") return await adminWelcomePut(env, request, s, auth);
-        if (path === "/api/admin/settings" && method === "GET") return await adminSettingsGet(env, s);
-        if (path === "/api/admin/settings" && method === "PUT") return await adminSettingsPut(env, request, s);
+        if (path === "/api/admin/settings" && method === "GET") return await adminSettingsGet(env, s, auth);
+        if (path === "/api/admin/settings" && method === "PUT") return await adminSettingsPut(env, request, s, auth);
         if (path === "/api/admin/announcements" && (method === "GET" || method === "POST")) return await adminAnnouncements(env, request, null);
         m = /^\/api\/admin\/announcements\/([\w-]+)$/.exec(path);
         if (m && (method === "PATCH" || method === "DELETE")) return await adminAnnouncements(env, request, m[1]);
+        if (path.startsWith("/api/admin/spotlight") || path === "/api/admin/ai-manager" || path.startsWith("/api/admin/ai-manager/") || path === "/api/admin/cleanup") {
+          const denied = requireSuperAdmin(auth);
+          if (denied) return denied;
+        }
         if (path === "/api/admin/spotlight" && method === "PUT") return await adminSpotlight(env, request, s);
         if (path === "/api/admin/spotlight/upload/start" && method === "POST") return await spotlightUploadStart(env, request, s);
         if (path === "/api/admin/spotlight/upload/complete" && method === "POST") return await spotlightUploadComplete(env, request);
