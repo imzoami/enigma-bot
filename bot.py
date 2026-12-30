@@ -2032,7 +2032,8 @@ async def _status_heartbeat():
                     "nick": (g.me.nick or "") if g.me else "",
                     "avatar": _safe_avatar(g),
                     "text_ch": len(g.text_channels), "voice_ch": len(g.voice_channels),
-                    "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"], "call_repeat": CALL_LINK_REPEAT and str(g.id) not in _SRV["call_repeat_off"],
+                    "stopped": str(g.id) in _SRV["paused"], "maint": str(g.id) in _SRV["maint"],
+                    "call_repeat": _call_link_repeat_enabled(g.id),
                     "tone": _SRV["tone"].get(str(g.id), ""),
                     "tones": [[k, str(v[0])[:32]] for k, v in
                               list(all_tones(g.id).items())[:60]],
@@ -2080,7 +2081,12 @@ _dashboard_seen = set()
 
 # ---------------- per-server settings (server owner dashboard) ----------------
 _SRV_FILE = os.environ.get("SERVER_SETTINGS_FILE", os.path.join(BASE_DIR, "server_settings.json"))
-_SRV = {"paused": [], "maint": [], "blocked": {}, "tone": {}, "call_repeat_off": []}
+_SRV = {"paused": [], "maint": [], "blocked": {}, "tone": {},
+        "call_repeat_off": [],  # absent = Call Link Repeat ON (default)
+        # gid -> selected repeat channel ids. Guild absent = default:
+        # saved announcement channels (purana behavior). Empty list =
+        # OA ne sab remove kar diye, kahin repeat nahi hoga.
+        "call_repeat_channels": {}}
 
 
 def _srv_load():
@@ -2092,6 +2098,10 @@ def _srv_load():
         _SRV["blocked"] = {str(g): [str(u) for u in us if str(u).isdigit()]
                            for g, us in data.get("blocked", {}).items() if isinstance(us, list)}
         _SRV["tone"] = {str(g): str(k) for g, k in data.get("tone", {}).items()}
+        _SRV["call_repeat_channels"] = {
+            str(g): [str(c) for c in cs if str(c).isdigit()]
+            for g, cs in data.get("call_repeat_channels", {}).items()
+            if isinstance(cs, list)}
     except Exception:
         pass
 
@@ -2356,6 +2366,39 @@ CALL_LINK_STAFF_USERNAMES = {
 _call_repeat_seen: dict = {}  # (guild_id, content) -> last repeat time
 
 
+def _call_link_repeat_enabled(guild_id) -> bool:
+    """OA dashboard Call Link Repeat toggle. Default ON: sirf OFF
+    karne par guild id server_settings call_repeat_off mein jati hai,
+    is liye purani settings file par bhi default ON rehta hai.
+    Env CALL_LINK_REPEAT=0 ho to hamesha OFF (owner kill-switch)."""
+    return bool(CALL_LINK_REPEAT
+                and str(guild_id) not in _SRV.get("call_repeat_off", []))
+
+
+def _call_repeat_selected_ids(guild_id, saved_ids) -> list:
+    """Repeat channels: OA selection ho to wahi, warna default saved
+    announcement channels. Empty selection = kahin repeat nahi.
+    Ye announcement saved list se ALAG hai; OA selection announcement
+    channel IDs ko change nahi karti."""
+    sel = _SRV.get("call_repeat_channels", {})
+    if str(guild_id) not in sel:
+        return [str(x) for x in saved_ids]
+    return [str(x) for x in sel.get(str(guild_id), [])]
+
+
+def _call_repeat_channel_rows(guild, saved_ids) -> list:
+    """Dashboard list: guild ke saare text channels + selected flag.
+    Sirf wahi channels selected dikhenge jo asal mein guild mein hain
+    (allowed channels se intersect)."""
+    selected = set(_call_repeat_selected_ids(guild.id, saved_ids))
+    rows = []
+    for ch in guild.text_channels:
+        rows.append({"id": str(ch.id),
+                     "name": str(getattr(ch, "name", "channel"))[:100],
+                     "selected": str(ch.id) in selected})
+    return rows
+
+
 def _call_link_channel_ids(content: str, guild_id) -> list:
     """Message mein se call (voice) channel ke candidate IDs.
     <#id> mention aur apne hi guild ka channels link; dusre guild ka
@@ -2396,10 +2439,12 @@ async def _repeat_call_link(message):
     Source channel selected ho to us mein bhi repeat hota hai (Umair,
     2026-12-24); same post 120s ke andar dobara repeat
     nahi hoti (staff khud kai channels mein post kare to bot spam na
-    kare). Selected channels = saved announcement channels; koi save
-    na ho to kahin nahi jayegi (announcement wala hi rule)."""
+    kare). Selected channels = OA dashboard selection; selection na
+    ho to default saved announcement channels; empty selection ho
+    to kahin repeat nahi hoga."""
     guild = getattr(message, "guild", None)
-    if not CALL_LINK_REPEAT or not guild or guild.id != CALL_LINK_GUILD_ID or str(guild.id) in _SRV["call_repeat_off"]:
+    if not guild or guild.id != CALL_LINK_GUILD_ID \
+            or not _call_link_repeat_enabled(guild.id):
         return None
     if getattr(message.author, "bot", False):
         return None
@@ -2411,6 +2456,12 @@ async def _repeat_call_link(message):
     voice_ids = _voice_call_ids(message)
     if not voice_ids:
         return None
+    saved = await _saved_ann_channels(guild.id)
+    selected = set(_call_repeat_selected_ids(guild.id, saved))
+    # Safety intersect: sirf guild ke asal text channels mein repeat.
+    targets = [ch for ch in guild.text_channels if str(ch.id) in selected]
+    if not targets:
+        return None  # empty selection / koi allowed channel nahi
     key = (guild.id, content)
     now = time.time()
     if now - _call_repeat_seen.get(key, 0) < 120:
@@ -2419,11 +2470,8 @@ async def _repeat_call_link(message):
     if len(_call_repeat_seen) > 256:
         _call_repeat_seen.clear()
         _call_repeat_seen[key] = now
-    saved = await _saved_ann_channels(guild.id)
     sent = failed = 0
-    for ch in guild.text_channels:
-        if str(ch.id) not in saved:
-            continue
+    for ch in targets:
         try:
             perms = ch.permissions_for(guild.me)
         except Exception:
@@ -2543,15 +2591,48 @@ async def _server_exec(t, d, reqid=""):
             if cmd == "stopbot" and gid not in L: L.append(gid)
             if cmd == "startbot" and gid in L: L.remove(gid)  # approval nahi badalta, sirf pause hatata hai
             _srv_save()
+        elif cmd == "callrepeat":
+            # OA dashboard: "gid | on/off/list",
+            # "gid | select | <channel_id>", "gid | remove | <channel_id>".
+            # Selection announcement saved list se ALAG hai
+            # (call_repeat_channels); announcement IDs change nahi hote.
+            mode = rest.strip().lower()
+            L = _SRV.setdefault("call_repeat_off", [])
+            if mode == "off" and gid not in L:
+                L.append(gid); _srv_save()
+            elif mode == "on" and gid in L:
+                L.remove(gid); _srv_save()
+            elif mode.startswith(("select", "remove")):
+                action, _, cid = mode.partition("|")
+                action, cid = action.strip(), cid.strip()
+                ch = g.get_channel(int(cid)) if cid.isdigit() else None
+                if ch is None or ch not in g.text_channels:
+                    raise ValueError("That channel is not a text channel in this server.")
+                sel_map = _SRV.setdefault("call_repeat_channels", {})
+                if gid not in sel_map:
+                    # Pehli change par default (saved announcement
+                    # channels) se shuru karo, behavior achanak na badle.
+                    sel_map[gid] = await _saved_ann_channels(gid)
+                sel = sel_map[gid]
+                if action == "select" and cid not in sel:
+                    sel.append(cid)
+                elif action == "remove" and cid in sel:
+                    sel.remove(cid)
+                _srv_save()
+            elif mode not in ("on", "off", "list"):
+                raise ValueError("Call Link Repeat: on, off, list, select ya remove bhejo")
+            saved_ids = await _saved_ann_channels(gid)
+            rows = _call_repeat_channel_rows(g, saved_ids)
+            await _dash_result(reqid, "callrepeat", gid,
+                               {"enabled": _call_link_repeat_enabled(gid),
+                                "channels": rows,
+                                "selected": [r["id"] for r in rows
+                                             if r["selected"]]})
+            result_sent = True
         elif cmd in ("maintenance_on", "maintenance_off"):
             L = _SRV["maint"]
             if cmd == "maintenance_on" and gid not in L: L.append(gid)
             if cmd == "maintenance_off" and gid in L: L.remove(gid)
-            _srv_save()
-        elif cmd in ("callrepeat_on", "callrepeat_off"):
-            L = _SRV["call_repeat_off"]
-            if cmd == "callrepeat_off" and gid not in L: L.append(gid)
-            if cmd == "callrepeat_on" and gid in L: L.remove(gid)
             _srv_save()
         elif cmd == "stopmusic":
             vc = g.voice_client
