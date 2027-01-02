@@ -845,13 +845,48 @@ var welcomeOf = (s) => ({
   css: typeof s["welcome.css"] === "string" ? s["welcome.css"] : "",
   revision: Number(s["welcome.revision"]) || 0
 });
+function decodeHtmlEntities(text) {
+  let out = String(text || "");
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(/&#x([0-9a-f]+);?/gi, (m, h) => { const n = parseInt(h, 16); return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ""; })
+      .replace(/&#(\d+);?/g, (m, d) => { const n = Number(d); return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ""; })
+      .replace(/&Tab;/gi, "\t").replace(/&NewLine;/gi, "\n").replace(/&colon;/gi, ":")
+      .replace(/&sol;/gi, "/").replace(/&bsol;/gi, "\\").replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&amp;/gi, "&");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
 function validateWelcomeCode(html, css) {
   if (typeof html !== "string" || typeof css !== "string") return "Welcome card code must be text.";
   if (html.length > 30000 || css.length > 30000) return "Welcome card code is too long (max 30000 characters each).";
-  // Owner/Super-Admin editor, but pasted code must never run script on visitors.
-  if (/<\s*(script|iframe|object|embed|base|meta|link|form)\b/i.test(html)) return "Script/iframe/form tags are not allowed in the welcome card. HTML and CSS only.";
-  if (/\son\w+\s*=/i.test(html) || /javascript\s*:/i.test(html)) return "Event handlers and javascript: links are not allowed in the welcome card.";
-  if (/<\/style|expression\s*\(|javascript\s*:|@import/i.test(css)) return "That CSS is not allowed in the welcome card.";
+  // Owner/Super-Admin editor, but pasted code must never run script on
+  // visitors. Decode entities first so &#106;avascript:, java&Tab;script:
+  // and data:text/html cannot slip past a plain text check.
+  const decodedHtml = decodeHtmlEntities(html);
+  const compactHtml = decodedHtml.replace(/[\u0000-\u0020\u007f]/g, "");
+  if (/<\s*(script|iframe|object|embed|base|meta|link|form|svg|math|animate|set|use)\b/i.test(decodedHtml)) return "Script/iframe/form tags are not allowed in the welcome card. HTML and CSS only.";
+  if (/\son\w+\s*=/i.test(decodedHtml) || /javascript:/i.test(compactHtml) || /vbscript:/i.test(compactHtml) || /data:text\/html/i.test(compactHtml)) return "Event handlers and javascript: links are not allowed in the welcome card.";
+  // URL attributes are allowlist-only: https://, a same-page #anchor, or a
+  // same-site /path (never protocol-relative //host).
+  const urlAttr = /\b(?:href|src|xlink:href|action|formaction|poster|background|cite|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  for (const m of decodedHtml.matchAll(urlAttr)) {
+    const value = String(m[1] ?? m[2] ?? m[3] ?? "").replace(/[\u0000-\u0020\u007f]/g, "");
+    if (!value) continue;
+    if (!(/^https:\/\//i.test(value) || value.startsWith("#") || (value.startsWith("/") && !value.startsWith("//")))) {
+      return "Only https links are allowed in the welcome card.";
+    }
+  }
+  if (/\bsrcset\s*=/i.test(decodedHtml)) return "srcset is not allowed in the welcome card.";
+  const decodedCss = decodeHtmlEntities(css);
+  const compactCss = decodedCss.replace(/[\u0000-\u0020\u007f]/g, "");
+  if (/<\/style|expression\(|javascript:|vbscript:|data:text\/html|@import|behavior:|-moz-binding/i.test(compactCss)) return "That CSS is not allowed in the welcome card.";
+  for (const m of decodedCss.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\)/gi)) {
+    const value = String(m[1] ?? m[2] ?? m[3] ?? "").replace(/[\u0000-\u0020\u007f]/g, "");
+    if (value && !(/^https:\/\//i.test(value) || (value.startsWith("/") && !value.startsWith("//")))) return "Only https URLs are allowed in welcome card CSS.";
+  }
   return null;
 }
 async function publicWelcome(env) {
@@ -1211,14 +1246,32 @@ async function registerTeam(env, request) {
     await releaseCounter(env, teamHour, "team_register", teamScope);
     return err(429, "rate_limited", "Too many team registrations today. Please try again tomorrow.");
   }
-  const id = uuid();
   const now = nowSec();
-  const row = await env.DB.prepare(
-    `INSERT INTO tournament_teams (id, serial, club_name, club_code, club_level, country, players_json, edit_code_hash, owner_user_id, edit_count, created_at, updated_at, vip_group, player_count)
-     SELECT ?6, (SELECT COALESCE(MAX(serial), 0) + 1 FROM tournament_teams), ?7, ?8, ?9, ?10, ?11, '', ?12, 0, ?13, ?13, ?14, ?15
-     WHERE NOT ${TEAM_CONFLICT}
-     RETURNING serial`
-  ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user ? user.id : null, now, team.vip_group, team.player_count).first();
+  let row = null;
+  // Serial is MAX(serial)+1 under a UNIQUE constraint: two registrations
+  // in the same instant can collide on serial. Retry with a fresh serial
+  // a few times instead of surfacing a 500; a duplicate team still
+  // returns no row via TEAM_CONFLICT and is reported as 409 below.
+  for (let attempt = 0; attempt < 4 && !row; attempt++) {
+    const id = uuid();
+    try {
+      row = await env.DB.prepare(
+        `INSERT INTO tournament_teams (id, serial, club_name, club_code, club_level, country, players_json, edit_code_hash, owner_user_id, edit_count, created_at, updated_at, vip_group, player_count)
+         SELECT ?6, (SELECT COALESCE(MAX(serial), 0) + 1 FROM tournament_teams), ?7, ?8, ?9, ?10, ?11, '', ?12, 0, ?13, ?13, ?14, ?15
+         WHERE NOT ${TEAM_CONFLICT}
+         RETURNING serial`
+      ).bind(...teamKeys(team, id), team.club, team.code, team.level, team.country, JSON.stringify(team.players), user ? user.id : null, now, team.vip_group, team.player_count).first();
+    } catch (e) {
+      const msg = String(e && e.message || "");
+      if (/owner_user_id|tournament_teams_owner/i.test(msg)) break; // one-team race -> 409 below
+      if (!/serial|UNIQUE constraint/i.test(msg) || attempt === 3) {
+        await releaseCounter(env, teamHour, "team_register", teamScope);
+        await releaseCounter(env, utcDay(), "team_register_day", teamScope);
+        if (/serial|UNIQUE constraint/i.test(msg)) return err(409, "registration_conflict", "Another team registered at the same moment. Please try again.");
+        throw e;
+      }
+    }
+  }
   if (!row) {
     await releaseCounter(env, teamHour, "team_register", teamScope);
     await releaseCounter(env, utcDay(), "team_register_day", teamScope);
@@ -1322,13 +1375,13 @@ async function publicBootstrap(env, request) {
       media: s["spotlight.file_key"] ? { kind: s["spotlight.file_kind"] || "image", url: "/spotlight-media" } : null,
       video: s["spotlight.file_key"] ? null : spotlightVideo
     } : { name: "", description: "", image_url: "", media: null, video: null },
-    support_categories: Array.isArray(s["support.categories"]) ? s["support.categories"] : [],
+    support_categories: Array.isArray(s["support.categories"]) && s["support.categories"].length ? s["support.categories"] : ["General", "Tournament", "Club", "Account", "Other"],
     registration: { reg_4p_enabled: s["reg_4p_enabled"] !== false, reg_2p_enabled: s["reg_2p_enabled"] !== false },
     tournament: menu.tournament ? { ...tourData, prize: canViewGatedData ? (tourData.prize || "") : "", reg_4p_enabled: s["reg_4p_enabled"] !== false, reg_2p_enabled: s["reg_2p_enabled"] !== false, teams_locked: !canViewGatedData, prize_locked: !canViewGatedData, teams_list: canViewGatedData ? await listTeams(env) : [] } : null,
     turnstile_site_key: env.TURNSTILE_SITE_KEY || "",
     google_client_id: googleClientId(env),
     facebook_app_id: env.FACEBOOK_APP_ID || "",
-    app_version: "2026-12-30-layout-v109",
+    app_version: "2027-01-02-layout-v110",
     upload_limits: { max_video_mb: capsOf(s)["caps.max_video_mb"] }
   };
   const etag = '"' + (await sha256Hex(JSON.stringify(payload))).slice(0, 32) + '"';
@@ -1360,12 +1413,6 @@ async function publicVideos(env, url) {
   }
   sql += " ORDER BY video_date DESC, created_at DESC, id DESC LIMIT 21";
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
-  try {
-    for (const t of results) {
-      await env.DB.prepare("UPDATE support_tickets SET seen_at = ?2 WHERE id = ?1 AND seen_at IS NULL").bind(t.id, nowSec()).run();
-    }
-  } catch {
-  }
   const page = results.slice(0, 20).map((v) => ({ ...v, url: `/media/${v.id}` }));
   const last = results[19];
   const nextCursor = results.length > 20 && last ? btoa(JSON.stringify({ d: last.video_date, c: last.created_at, i: last.id })) : null;
@@ -1477,15 +1524,27 @@ async function uploadStart(env, request) {
     await rollbackStorage();
     throw e;
   }
-  const uploadUrl = await presign(b2Config(env), "PUT", incompleteKey, 600, {
-    "content-type": contentType,
-    "content-length": String(size)
-  });
+  let uploadUrl, uploadSessionToken;
+  try {
+    uploadUrl = await presign(b2Config(env), "PUT", incompleteKey, 600, {
+      "content-type": contentType,
+      "content-length": String(size)
+    });
+    uploadSessionToken = await makeUploadSession(env, request);
+  } catch (e) {
+    // Roll the reservation back so a presign/session failure does not
+    // hold storage quota and daily counters for an hour.
+    try { await env.DB.prepare("DELETE FROM videos WHERE id = ?1 AND status = 'uploading'").bind(id).run(); } catch {}
+    await releaseCounter(env, day, "uploads_started", scope);
+    await releaseCounter(env, day, "uploads_started", "global");
+    await rollbackStorage();
+    throw e;
+  }
   try {
     await activity(env, "upload_started", "video", id);
   } catch {
   }
-  return json({ video_id: id, upload_url: uploadUrl, complete_token: completeToken, upload_session_token: await makeUploadSession(env, request), expires_in: 600 }, 201, NO_STORE);
+  return json({ video_id: id, upload_url: uploadUrl, complete_token: completeToken, upload_session_token: uploadSessionToken, expires_in: 600 }, 201, NO_STORE);
 }
 async function loadUpload(env, id, token) {
   const v = await env.DB.prepare("SELECT * FROM videos WHERE id = ?1").bind(id).first();
@@ -1710,7 +1769,7 @@ async function createTicket(env, request, source) {
   let category = null;
   if (source === "support") {
     category = cleanStr(body.category, 60);
-    const allowed = Array.isArray(s["support.categories"]) ? s["support.categories"] : [];
+    const allowed = Array.isArray(s["support.categories"]) && s["support.categories"].length ? s["support.categories"] : ["General", "Tournament", "Club", "Account", "Other"];
     if (!allowed.includes(category)) return err(400, "invalid_category", "Please choose a valid category.");
   }
   if (!name) return err(400, "invalid_name", "Please enter your name.");
@@ -2190,13 +2249,33 @@ async function loginCodeGate(env, request, user, guardScope, guard, body, logMet
     : { fails: 0, stage: 0, locked_until: 0, code_hash: null, code_expires_at: 0, code_attempts: 0, pending_user_id: null };
   const loginCode = cleanStr(body.code, 6);
   if (loginCode) {
+    if (!await reserveCounter(env, hourWindow, "user_login_code_try_ip", await ipScope(env, request), 20)) {
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(429, "rate_limited", "Too many code attempts. Please try again later.") };
+    }
+    // Claim one attempt atomically BEFORE comparing, so parallel guesses
+    // cannot burst past the 5-try cap on a stale read.
+    await ensureLoginGuard(env);
+    const claimed = await env.DB.prepare(
+      `UPDATE login_guard SET code_attempts = code_attempts + 1, updated_at = ?4
+       WHERE scope = ?1 AND pending_user_id = ?2 AND code_hash IS NOT NULL
+         AND code_expires_at >= ?3 AND code_attempts < 5
+       RETURNING code_attempts, code_hash`
+    ).bind(guardScope, user.id, now, now).first();
     const codeHash = await hmacHex(env.SESSION_SECRET, "login-code:" + user.id + ":" + loginCode);
-    const codeOk = g.pending_user_id === user.id && g.code_hash && g.code_expires_at >= now
-      && (g.code_attempts || 0) < 5 && timingSafeEqual(codeHash, g.code_hash);
+    const codeOk = !!claimed && timingSafeEqual(codeHash, claimed.code_hash || "");
     if (!codeOk) {
-      g.code_attempts = (g.code_attempts || 0) + 1;
-      if (g.code_attempts >= 5) { g.code_hash = null; g.code_expires_at = 0; g.code_attempts = 0; g.pending_user_id = null; }
-      await saveLoginGuard(env, guardScope, g);
+      if (claimed && claimed.code_attempts >= 5) {
+        await env.DB.prepare("UPDATE login_guard SET code_hash = NULL, code_expires_at = 0, code_attempts = 0, pending_user_id = NULL, updated_at = ?2 WHERE scope = ?1").bind(guardScope, now).run();
+      }
+      await recordLoginLog(env, request, user.username, "failed", logMethod);
+      return { response: err(401, "invalid_login_code", "This code is invalid or expired. Please sign in again to get a new code.") };
+    }
+    // Consume the code atomically so it cannot be replayed in parallel.
+    const consumed = await env.DB.prepare(
+      "UPDATE login_guard SET code_hash = NULL, code_expires_at = 0, code_attempts = 0, pending_user_id = NULL, updated_at = ?3 WHERE scope = ?1 AND code_hash = ?2 RETURNING scope"
+    ).bind(guardScope, claimed.code_hash, now).first();
+    if (!consumed) {
       await recordLoginLog(env, request, user.username, "failed", logMethod);
       return { response: err(401, "invalid_login_code", "This code is invalid or expired. Please sign in again to get a new code.") };
     }
@@ -2408,11 +2487,16 @@ async function userMe(env, request) {
   await ensureUsersTable(env);
   const data = await readUserSession(env, parseCookies(request).jdc_user);
   if (!data) return json({ user: null }, 200, NO_STORE);
-  const user = await env.DB.prepare("SELECT id, username, email, is_admin, is_super_admin, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, display_name, name_style_json, is_admin, is_super_admin, session_version, photo_data FROM users WHERE id = ?1").bind(data.uid).first();
   if (!user || user.session_version !== data.ver) return json({ user: null }, 200, NO_STORE);
   return json({ user: publicUser(user) }, 200, NO_STORE);
 }
 async function userResetPassword(env, request) {
+  // Change-password is a signed-in action only. Knowing/guessing a
+  // username + current password from a guest request must never change
+  // the password or bump session_version (that bypassed the Owner/Super
+  // every-login email code). The UI has no guest change-password form;
+  // signed-out recovery stays on forgot-password + email code.
   await ensureUsersTable(env);
   const body = await bodyJson(request);
   const username = cleanStr(body.username, 24);
@@ -2422,15 +2506,27 @@ async function userResetPassword(env, request) {
   if (passwordTooLong(password) || passwordTooLong(confirm) || passwordTooLong(current)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
-  if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_change_pw", await ipScope(env, request), 10)) {
+  const sessionUser = await currentUser(env, request);
+  if (!sessionUser) return err(401, "not_logged_in", "Please sign in first to change your password.");
+  if (username && username.toLowerCase() !== String(sessionUser.username || "").toLowerCase()) {
+    return err(403, "not_your_account", "You can change only your own password.");
+  }
+  const hourWindow = utcDay() + ":" + Math.floor(nowSec() / 3600);
+  if (!await reserveCounter(env, hourWindow, "user_change_pw", await ipScope(env, request), 10)) {
     return err(429, "rate_limited", "Too many attempts. Please try again later.");
   }
-  const user = await env.DB.prepare("SELECT * FROM users WHERE lower(username) = lower(?1)").bind(username).first();
+  if (!await reserveCounter(env, hourWindow, "user_change_pw_user", sessionUser.id, 5)) {
+    return err(429, "rate_limited", "Too many attempts. Please try again later.");
+  }
+  const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?1").bind(sessionUser.id).first();
   const currentOk = await verifyUserPassword(current, user ? user.password_hash : DUMMY_PASSWORD_HASH);
   if (!user || !currentOk) {
-    return err(401, "invalid_login", "Username or current password is incorrect.");
+    await recordLoginLog(env, request, sessionUser.username, "failed", "password");
+    return err(401, "invalid_login", "Current password is incorrect.");
   }
   await env.DB.prepare("UPDATE users SET password_hash = ?2, session_version = session_version + 1, updated_at = ?3 WHERE id = ?1").bind(user.id, await hashUserPassword(password), nowSec()).run();
+  try { await activity(env, "password_changed", "user", user.id, null, null, { username: user.username }); } catch {}
+  await recordLoginLog(env, request, user.username, "success", "password");
   return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
 }
 async function userPhoto(env, request) {
@@ -2513,18 +2609,26 @@ async function userResetWithCode(env, request) {
   if (passwordTooLong(password) || passwordTooLong(confirm)) return passwordTooLongErr();
   if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters.");
   if (password !== confirm) return err(400, "password_mismatch", "Passwords do not match. Please try again.");
+  if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_reset_code_try_ip", await ipScope(env, request), 20)) {
+    return err(429, "rate_limited", "Too many code attempts. Please try again later.");
+  }
   const user = await env.DB.prepare("SELECT id FROM users WHERE lower(email) = lower(?1)").bind(email).first();
   if (!user) return err(400, "invalid_code", "This reset code is invalid or expired. Please request a new code.");
   const row = await env.DB.prepare("SELECT * FROM password_reset_codes WHERE user_id = ?1 AND used = 0 ORDER BY created_at DESC LIMIT 1").bind(user.id).first();
-  if (!row || row.expires_at < nowSec() || row.attempts >= 5) {
+  if (!row || row.expires_at < nowSec()) {
     return err(400, "invalid_code", "This reset code is invalid or expired. Please request a new code.");
   }
+  // Atomic attempt claim before comparing (parallel guesses share the cap).
+  const claimed = await env.DB.prepare(
+    "UPDATE password_reset_codes SET attempts = attempts + 1 WHERE id = ?1 AND used = 0 AND attempts < 5 AND expires_at >= ?2 RETURNING attempts, code_hash"
+  ).bind(row.id, nowSec()).first();
+  if (!claimed) return err(400, "invalid_code", "This reset code is invalid or expired. Please request a new code.");
   const codeHash = await hmacHex(env.SESSION_SECRET, "reset:" + user.id + ":" + code);
-  if (!timingSafeEqual(codeHash, row.code_hash)) {
-    await env.DB.prepare("UPDATE password_reset_codes SET attempts = attempts + 1 WHERE id = ?1").bind(row.id).run();
+  if (!timingSafeEqual(codeHash, claimed.code_hash)) {
     return err(400, "invalid_code", "This reset code is invalid or expired. Please request a new code.");
   }
-  await env.DB.prepare("UPDATE password_reset_codes SET used = 1 WHERE id = ?1").bind(row.id).run();
+  const consumed = await env.DB.prepare("UPDATE password_reset_codes SET used = 1 WHERE id = ?1 AND used = 0 RETURNING id").bind(row.id).first();
+  if (!consumed) return err(400, "invalid_code", "This reset code is invalid or expired. Please request a new code.");
   await env.DB.prepare("UPDATE users SET password_hash = ?2, session_version = session_version + 1, updated_at = ?3 WHERE id = ?1").bind(user.id, await hashUserPassword(password), nowSec()).run();
   await clearLoginGuard(env, await loginGuardScope(env, request));
   return json({ ok: true }, 200, { ...NO_STORE, "set-cookie": clearUserCookie });
@@ -2535,22 +2639,29 @@ async function userVerifyRegistration(env, request) {
   const body = await bodyJson(request);
   const email = cleanStr(body.email, 120).toLowerCase();
   const code = cleanStr(body.code, 6);
+  if (!await reserveCounter(env, utcDay() + ":" + Math.floor(nowSec() / 3600), "user_verify_code_try_ip", await ipScope(env, request), 20)) {
+    return err(429, "rate_limited", "Too many code attempts. Please try again later.");
+  }
   const row = await env.DB.prepare("SELECT * FROM pending_registrations WHERE lower(email) = lower(?1) ORDER BY created_at DESC LIMIT 1").bind(email).first();
-  if (!row || row.expires_at < nowSec() || row.attempts >= 5) {
+  if (!row || row.expires_at < nowSec()) {
     return err(400, "invalid_code", "This code is invalid or expired. Please register again to get a new code.");
   }
+  const claimed = await env.DB.prepare(
+    "UPDATE pending_registrations SET attempts = attempts + 1 WHERE id = ?1 AND attempts < 5 AND expires_at >= ?2 RETURNING attempts, code_hash"
+  ).bind(row.id, nowSec()).first();
+  if (!claimed) return err(400, "invalid_code", "This code is invalid or expired. Please register again to get a new code.");
   const codeHash = await hmacHex(env.SESSION_SECRET, "register:" + email + ":" + code);
-  if (!timingSafeEqual(codeHash, row.code_hash)) {
-    await env.DB.prepare("UPDATE pending_registrations SET attempts = attempts + 1 WHERE id = ?1").bind(row.id).run();
+  if (!timingSafeEqual(codeHash, claimed.code_hash)) {
     return err(400, "invalid_code", "This code is invalid or expired. Please register again to get a new code.");
   }
+  const consumedPending = await env.DB.prepare("DELETE FROM pending_registrations WHERE id = ?1 RETURNING id").bind(row.id).first();
+  if (!consumedPending) return err(400, "invalid_code", "This code is invalid or expired. Please register again to get a new code.");
   const user = { id: uuid(), username: row.username, session_version: 1 };
   try {
     await env.DB.prepare("INSERT INTO users (id, username, email, password_hash, session_version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)").bind(user.id, row.username, row.email, row.password_hash, nowSec()).run();
   } catch {
     return err(409, "username_taken", "This username or email is already registered.");
   }
-  await env.DB.prepare("DELETE FROM pending_registrations WHERE id = ?1").bind(row.id).run();
   const token = await makeUserSession(env, user);
   return json({ ...publicUser({ username: user.username, email: row.email || null, photo_data: null, is_admin: 0 }) }, 201, { ...NO_STORE, "set-cookie": userCookie(token) });
 }
@@ -2848,7 +2959,7 @@ async function adminActivityList(env, auth) {
     id: r.id,
     username: r.username || "Unknown",
     result: r.result === "success" ? "success" : "failed",
-    method: ["password", "google", "facebook"].includes(r.method) ? r.method : "password",
+    method: ["password", "google", "facebook", "password_lock", "password_code"].includes(r.method) ? r.method : "password",
     city: r.city || "Unknown",
     country: r.country || "Unknown",
     created_at: r.created_at
